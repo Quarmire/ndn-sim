@@ -38,6 +38,15 @@ pub enum ChannelEvent {
         /// The sender's device.
         writer: Name,
     },
+    /// A message this device itself emitted, given back by its own stream (the node's local
+    /// feed, channel.md 17.11): in process, never over the network, and never counted among the
+    /// messages a receiver is given by a sender.
+    Own {
+        /// Its path, relative to the space.
+        path: Name,
+        /// Its payload.
+        bytes: Bytes,
+    },
     /// Messages were missed (dropped by the mode, or held frames no checkpoint listed in time).
     Lagged {
         /// How many.

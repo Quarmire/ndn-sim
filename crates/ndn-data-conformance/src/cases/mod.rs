@@ -86,6 +86,7 @@ mod c38_revoked_issuer;
 mod c39_long_names;
 mod c40_clock_stepped_back;
 mod c41_clock_not_ratcheted;
+mod c42_own_emission_in_own_get;
 mod chain_kit;
 mod channel_kit;
 mod channel_ledger;
@@ -240,6 +241,7 @@ pub const CASES: &[Case] = &[
     c39_long_names::CASE,
     c40_clock_stepped_back::CASE,
     c41_clock_not_ratcheted::CASE,
+    c42_own_emission_in_own_get::CASE,
     d8_batched_burst::CASE,
     d9_crash_between_put_and_flush::CASE,
     d10_crash_peer_returns_entries::CASE,

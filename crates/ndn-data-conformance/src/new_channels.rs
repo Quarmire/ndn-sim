@@ -55,23 +55,37 @@ fn refused(what: &str, e: &dyn std::fmt::Display, next: ndn_heap::NextStep) -> F
     )
 }
 
-/// A receiver's `Items` as the neutral stream.
-struct NewItems(Items);
+/// A receiver's `Items` as the neutral stream. A message whose writer is this node's own device
+/// is the node's local feed (its own emission, in process): it is told as
+/// [`ChannelEvent::Own`], never as a message a sender sent.
+struct NewItems {
+    items: Items,
+    own: Name,
+}
 
 impl ChannelItems for NewItems {
     fn drain(&mut self) -> Vec<ChannelEvent> {
         let mut told = Vec::new();
-        while let Some(Some(next)) = self.0.next().now_or_never() {
+        while let Some(Some(next)) = self.items.next().now_or_never() {
             told.push(match next {
+                Ok(got) if got.author.writer == self.own => ChannelEvent::Own {
+                    path: got.path,
+                    bytes: got.bytes,
+                },
                 Ok(got) => ChannelEvent::Message {
                     path: got.path,
                     bytes: got.bytes,
                     writer: got.author.writer.clone(),
                 },
                 Err(GetNotice::Lagged { missed }) => ChannelEvent::Lagged { missed },
-                Err(GetNotice::Retracted { writer, from, to }) => {
-                    ChannelEvent::Retracted { writer, from, to }
-                }
+                // The neutral stream is one channel per sender: the cases drive slot 0 only,
+                // so a retraction of another author slot is not told as slot 0's.
+                Err(GetNotice::Retracted {
+                    writer,
+                    slot: 0,
+                    from,
+                    to,
+                }) => ChannelEvent::Retracted { writer, from, to },
                 Err(GetNotice::Withdrawn { id, why }) => ChannelEvent::Ended {
                     why: format!(
                         "kept entry {id:?} withdrawn ({why:?}), which a stream of emissions only \
@@ -93,7 +107,7 @@ impl ChannelItems for NewItems {
     }
 
     fn hello(&self) -> bool {
-        self.0.hello_seen()
+        self.items.hello_seen()
     }
 }
 
@@ -116,7 +130,10 @@ impl Channels for NewChannels {
         let items = heap
             .get(Select::Prefix(Name::root()), opts)
             .map_err(|e| refused(&format!("{space} cannot be taken live"), &e, e.next()))?;
-        Ok(Box::new(NewItems(items)))
+        Ok(Box::new(NewItems {
+            items,
+            own: self.node.name().clone(),
+        }))
     }
 
     async fn ask(&self, space: &Name, sender: &Name) -> Result<u64, Failure> {

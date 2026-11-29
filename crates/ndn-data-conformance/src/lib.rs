@@ -12,7 +12,7 @@
 //! spaces a device joined, the calls its host's link layer was asked), whose recording core is
 //! [`host::IntroduceCore`]. One implementation runs them: `ndn-heap`'s `Node`
 //! ([`NewReference`]) and `ndn-invite`'s host (through `new_invite`). The channel cases
-//! (`c19`–`c41`) drive [`Channels`], `ndn-heap`'s live channels over the forwarders' side tables
+//! (`c19`–`c42`) drive [`Channels`], `ndn-heap`'s live channels over the forwarders' side tables
 //! (its `adversary` feature seals a frame or a checkpoint as a compromised key holder would),
 //! beside the durability and chain cases (`d9`–`d16`, `q1`–`q6`), which are written over
 //! `Spaces`.

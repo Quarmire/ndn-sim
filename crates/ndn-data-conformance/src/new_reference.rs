@@ -12,13 +12,14 @@
 //! A space is a name `<O>/32=data/<c>`, a path a name below it. The neutral [`Spaces`] verbs map
 //! one to one: `create` to `Node::create`, `change` to `Heap::change`, `put` to `Heap::put` (the
 //! default durability: durable at once while no peer is known), `get` to `Heap::get`, `watch` to
-//! `Heap::watch` from the empty frontier, `applied` to `Heap::applied`. A device follows a space
+//! the kept values of `Heap::get` and what the space says of itself (`members()`, `alerts()`, woken by
+//! `state_changed`), `applied` to `Heap::applied`. A device follows a space
 //! from its first verb on it (`Node::open`).
 //!
 //! The revocation cut the root flows sign is `Node::revocation_cut` of the root device's node
 //! ([`Cutter`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,8 +29,9 @@ use bytes::Bytes;
 use ndn_app::EngineAppExt;
 use ndn_heap::wire::{self, Body, Entry, Payload, PutBody};
 use ndn_heap::{
-    Adopter, Alert, Change, Changes, Config, CutBound, EntryId, Frontier, Heap, HeapError, Item,
-    MembersChange, Name, Node, PutOptions, Readers, Refusal, Scoping, Share, Timestamp, Transport,
+    Adopter, Alert, Config, CutBound, EntryId, GetNotice, GetOptions, Got, Heads, Heap, HeapError,
+    Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOptions, Readers,
+    Refusal, Scoping, Select, Share, Timestamp, Transport,
 };
 use ndn_invite::{Entropy, HintCandidate, HintKind, IntroPolicy, InviteConfig, Invites, LinkHint};
 use ndn_packet::{Data, NameComponent};
@@ -483,6 +485,22 @@ fn failure(e: HeapError) -> Failure {
     )
 }
 
+/// `Heap::get` of every path of the space, kept values only: what is held now, then each change
+/// and withdrawal. The kept side lists the heads itself again for a reader that falls behind.
+/// `heads` is the winner of each path, or every head (what a watch needs: an entry that is a head
+/// but does not win is still told, and still told withdrawn when a cut or a revocation refuses it).
+fn heap_items(heap: &Heap, heads: Heads) -> Result<Items, Failure> {
+    heap.get(
+        Select::Prefix(Name::root()),
+        GetOptions {
+            live: Live::Off,
+            heads,
+            ..GetOptions::default()
+        },
+    )
+    .map_err(failure)
+}
+
 /// How long a grant of `device`'s host lasts: `Some(ZERO)` for a host that makes none.
 fn grant_for(device: &DeviceSpec) -> Option<Duration> {
     if device.link_grants {
@@ -598,44 +616,34 @@ impl NewSpaces {
         }
     }
 
-    /// What `heap` lists now, without waiting for anything new: the heads it holds and the
-    /// alerts standing.
-    async fn listing(&self, heap: &Heap) -> Result<Vec<Change>, Failure> {
-        let mut changes = heap.watch(&Frontier::new()).await.map_err(failure)?;
-        let mut listed = Vec::new();
-        while let Ok(Some(change)) =
-            tokio::time::timeout(Duration::from_millis(1), changes.next()).await
-        {
-            listed.push(change.map_err(failure)?);
-        }
-        Ok(listed)
-    }
-
-    /// Why `heap` refuses the entry `id`, if it does: from its standing alerts.
-    async fn refusal(
-        &self,
-        heap: &Heap,
-        id: &EntryId,
-    ) -> Result<Option<(RefusalKind, String)>, Failure> {
+    /// Why `heap` refuses the entry `id`, if it does: from the alerts it lists, the latest first.
+    /// Only the refusals that stand are read: an entry outside a removal cut, and the judge's
+    /// own (a lapsed, untrusted or suspected key). Any other refusal (a key not yet listed as a
+    /// writer, say) is a judgement of the moment, which a record that arrives later reverses, and
+    /// is no answer to "is this entry refused".
+    fn refusal(&self, heap: &Heap, id: &EntryId) -> Option<(RefusalKind, String)> {
         let same = |other: &EntryId| other.device == id.device && other.seq == id.seq;
-        for change in self.listing(heap).await? {
-            match change {
-                Change::Alert(Alert::OutsideCut { id: other }) if same(&other) => {
-                    return Ok(Some((
-                        RefusalKind::OutsideCut,
-                        format!("{} is outside a removal cut", id.device),
-                    )));
-                }
-                Change::Alert(Alert::Refused { id: other, why, .. })
-                | Change::Withdrawn { id: other, why }
-                    if same(&other) =>
+        heap.alerts()
+            .into_iter()
+            .rev()
+            .find_map(|alert| match alert {
+                Alert::OutsideCut { id: other } if same(&other) => Some((
+                    RefusalKind::OutsideCut,
+                    format!("{} is outside a removal cut", id.device),
+                )),
+                Alert::Refused { id: other, why, .. }
+                    if same(&other)
+                        && matches!(
+                            why,
+                            Refusal::Lapsed { .. }
+                                | Refusal::Untrusted { .. }
+                                | Refusal::Suspected { .. }
+                        ) =>
                 {
-                    return Ok(Some((refusal_kind(&why), why.to_string())));
+                    Some((refusal_kind(&why), why.to_string()))
                 }
-                _ => {}
-            }
-        }
-        Ok(None)
+                _ => None,
+            })
     }
 
     /// What the applied entry `id` of `space`, whose packet is `entry`, wrote.
@@ -673,11 +681,15 @@ impl NewSpaces {
             Body::Sealed(_) => {
                 // A sealed entry is opened by the node; the public surface gives its bytes for
                 // a head of its path.
-                for change in self.listing(heap).await? {
-                    if let Change::Put(head) | Change::Removed(head) = change
-                        && head.id == *id
+                let mut held = heap_items(heap, Heads::Winner)?;
+                held.caught_up().await;
+                let mut listed = Vec::new();
+                held.next_batch(&mut listed);
+                for got in listed {
+                    if let Kind::Kept(kept) = &got.kind
+                        && kept.id == *id
                     {
-                        return Ok(read(head.path, head.bytes));
+                        return Ok(read(got.path, got.bytes));
                     }
                 }
                 Err(Failure::new(format!(
@@ -761,17 +773,12 @@ impl Spaces for NewSpaces {
 
     async fn watch(&self, space: &Name) -> Result<Box<dyn SpaceChanges>, Failure> {
         let heap = self.heap(space).await?;
-        let changes = heap.watch(&Frontier::new()).await.map_err(failure)?;
-        let members = heap.members();
-        Ok(Box::new(NewChanges {
-            changes,
-            view: NewSpaces {
-                run: Arc::clone(&self.run),
-                persons: self.persons.clone(),
-            },
-            space: space.clone(),
-            members: heap.members_known().then(|| members_of(members)),
-        }))
+        let items = heap_items(&heap, Heads::All)?;
+        let view = NewSpaces {
+            run: Arc::clone(&self.run),
+            persons: self.persons.clone(),
+        };
+        Ok(Box::new(NewChanges::begin(view, space, heap, items)))
     }
 
     async fn open(&self, space: &Name) -> Result<(), Failure> {
@@ -831,38 +838,233 @@ impl Spaces for NewSpaces {
                 .await
                 .map(EntryRead::Read);
         }
-        Ok(match self.refusal(&heap, &id).await? {
+        Ok(match self.refusal(&heap, &id) {
             Some((kind, text)) => EntryRead::Refused { kind, text },
             None => EntryRead::NotHeld,
         })
     }
 }
 
-/// A watch of a space, as neutral events.
+/// A watch of a space, as neutral events: what `Heap::get` tells of its heads (every head: what is
+/// held, then each change, and a withdrawal), and what the space says of itself, read when
+/// `Heap::state_changed` wakes (the members, when they differ from the last told, each alert
+/// newly listed, and each entry that is no longer applied).
+///
+/// Where `watch` said more than `get` does, this stream says it from what is read:
+///
+/// - `get` is never told `Lagged` for a kept value: a slow reader is given each path's current
+///   head again by the stream itself, so this stream drops no change it would have to say it
+///   dropped and raises [`SpaceEvent::Lagged`] only if `get` itself says so.
+/// - `get` tells `Withdrawn` for a head it told, and only for that: a reader that never held an
+///   entry has nothing to drop. The neutral [`SpaceEvent::Withdrawn`] is for every entry the
+///   device applied (a cut or a revocation refuses it later), told or not, a superseded one
+///   included, so an entry of the space that `Heap::applied` held and no longer holds is told
+///   withdrawn here when `get` did not tell it, with the reason the alerts give (else `Other`).
+/// - An alert is listed once while it stands, so a repeat of the same alert is told once.
 struct NewChanges {
-    changes: Changes,
+    items: Items,
+    heap: Heap,
     view: NewSpaces,
     space: Name,
-    /// The members in force when the watch began, told first: the layer lists the heads it holds
-    /// and tells a members change as it happens, and a watch of a space states what is in force.
-    members: Option<SpaceMembers>,
+    /// The state version the members and alerts below were read after (the wake rule: the version
+    /// is read before the answers it stands for).
+    seen: u64,
+    /// Whether `state_changed` may still answer: it answers `None` once the node stopped or the
+    /// space was left, and the kept side then ends by itself.
+    state_open: bool,
+    /// The members last told: those in force when the watch began (a watch of a space states what
+    /// is in force), then each change of them.
+    members: Option<Members>,
+    /// The alerts last listed.
+    alerts: Vec<Alert>,
+    /// The heads `get` told that it still holds as told: it tells their withdrawal itself.
+    held: HashSet<EntryId>,
+    /// The entries of the space applied when the state was last read.
+    applied: HashSet<EntryId>,
+    /// The entries told withdrawn and not applied again since.
+    withdrawn: HashSet<EntryId>,
+    /// The entries of the space this device's store holds: the id each packet states, by name.
+    packets: HashMap<Name, (Bytes, EntryId)>,
+    /// Events read ahead of the caller: the members and alerts that stood when the watch began,
+    /// and what each wake of the state told.
+    queued: VecDeque<SpaceEvent>,
+}
+
+/// What the kept item `kept` of `got` says, as `Heap::kept` gives it.
+fn item_of(got: &Got, kept: &Kept) -> Item {
+    Item {
+        path: got.path.clone(),
+        bytes: got.bytes.clone(),
+        by: got.author.by.clone(),
+        writer: got.author.writer.clone(),
+        id: kept.id.clone(),
+        as_of: kept.as_of,
+    }
 }
 
 impl NewChanges {
-    fn event(&self, change: Change) -> SpaceEvent {
-        let space = &self.space;
-        match change {
-            Change::Put(item) => SpaceEvent::Put(self.view.item(space, &item)),
-            Change::Removed(item) => SpaceEvent::Removed(self.view.item(space, &item)),
-            Change::Withdrawn { id, why } => SpaceEvent::Withdrawn {
-                entry: key_of(space, &id),
-                kind: refusal_kind(&why),
-                why: why.to_string(),
-            },
-            Change::Members(members) => SpaceEvent::Members(members_of(members)),
-            Change::Lagged { .. } => SpaceEvent::Lagged,
-            Change::Alert(alert) => SpaceEvent::Alert(alert_of(alert)),
+    /// A watch of `space` over `heap`'s `items`, which read the state at `seen` first.
+    fn begin(view: NewSpaces, space: &Name, heap: Heap, items: Items) -> NewChanges {
+        // The wake rule: the version is read before the answers it stands for, so a change after
+        // it is a wake of the first wait and never missed.
+        let seen = heap.state_version();
+        let members = heap.members_known().then(|| heap.members());
+        let alerts = heap.alerts();
+        let queued = members
+            .iter()
+            .map(|m| SpaceEvent::Members(members_of(m.clone())))
+            .chain(
+                alerts
+                    .iter()
+                    .map(|a| SpaceEvent::Alert(alert_of(a.clone()))),
+            )
+            .collect();
+        let mut changes = NewChanges {
+            items,
+            heap,
+            view,
+            space: space.clone(),
+            seen,
+            state_open: true,
+            members,
+            alerts,
+            held: HashSet::new(),
+            applied: HashSet::new(),
+            withdrawn: HashSet::new(),
+            packets: HashMap::new(),
+            queued,
+        };
+        changes.applied = changes.applied_now();
+        changes
+    }
+
+    /// The entries of the space this device's store holds that `Heap::applied` says are applied.
+    fn applied_now(&mut self) -> HashSet<EntryId> {
+        let mut now = HashSet::new();
+        for (name, wire) in packets(&self.view.run.store) {
+            let Some(parsed) = parse_entry(&name).filter(|p| p.after == 0 && p.space == self.space)
+            else {
+                continue;
+            };
+            let id = match self.packets.get(&name) {
+                Some((held, id)) if *held == wire => id.clone(),
+                _ => {
+                    let id = EntryId {
+                        device: parsed.device,
+                        seq: parsed.seq,
+                        digest: wire::signed_digest(&wire),
+                    };
+                    self.packets.insert(name, (wire, id.clone()));
+                    id
+                }
+            };
+            if self.heap.applied(&id) {
+                now.insert(id);
+            }
         }
+        now
+    }
+
+    /// What `get` told, as an event.
+    fn told(&mut self, next: Result<Got, GetNotice>) -> Result<Option<SpaceEvent>, Failure> {
+        let space = self.space.clone();
+        Ok(Some(match next {
+            Ok(got) => match &got.kind {
+                Kind::Kept(kept) => {
+                    for gone in &kept.supersedes {
+                        self.held.remove(gone);
+                    }
+                    self.held.insert(kept.id.clone());
+                    let item = self.view.item(&space, &item_of(&got, kept));
+                    if kept.removed {
+                        SpaceEvent::Removed(item)
+                    } else {
+                        SpaceEvent::Put(item)
+                    }
+                }
+                other => {
+                    return Err(Failure::new(format!(
+                        "a get of kept values only told {other:?} at {}",
+                        got.path
+                    )));
+                }
+            },
+            Err(GetNotice::Withdrawn { id, why }) => {
+                self.held.remove(&id);
+                // Told already, from the state, when the wake came first.
+                if !self.withdrawn.insert(id.clone()) {
+                    return Ok(None);
+                }
+                SpaceEvent::Withdrawn {
+                    entry: key_of(&space, &id),
+                    kind: refusal_kind(&why),
+                    why: why.to_string(),
+                }
+            }
+            Err(GetNotice::Lagged { .. }) => SpaceEvent::Lagged,
+            // Heads this stream told that left the head set with no new head (a withdrawal told
+            // as `Withdrawn` already): the neutral stream keeps no value per head.
+            Err(GetNotice::HeadsEnded { ids, .. }) => {
+                for gone in &ids {
+                    self.held.remove(gone);
+                }
+                return Ok(None);
+            }
+            Err(GetNotice::KeptEnded { why }) => {
+                return Err(Failure::new(format!("the watch of {space} ended: {why}")));
+            }
+            Err(other) => {
+                return Err(Failure::new(format!(
+                    "the watch of {space} was told {other:?}, which a get of kept values does \
+                     not say"
+                )));
+            }
+        }))
+    }
+
+    /// The state moved to `version`: queue the members if they changed, each alert newly listed
+    /// and each entry applied before and not now that `get` does not tell withdrawn itself.
+    fn state_moved(&mut self, version: u64) {
+        self.seen = version;
+        if self.heap.members_known() {
+            let now = self.heap.members();
+            if self.members.as_ref() != Some(&now) {
+                self.queued
+                    .push_back(SpaceEvent::Members(members_of(now.clone())));
+                self.members = Some(now);
+            }
+        }
+        let listed = self.heap.alerts();
+        for alert in listed.iter().filter(|a| !self.alerts.contains(a)) {
+            self.queued
+                .push_back(SpaceEvent::Alert(alert_of(alert.clone())));
+        }
+        self.alerts = listed;
+        let now = self.applied_now();
+        self.withdrawn.retain(|id| !now.contains(id));
+        let gone: Vec<EntryId> = self
+            .applied
+            .iter()
+            .filter(|id| !now.contains(*id) && !self.held.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            if !self.withdrawn.insert(id.clone()) {
+                continue;
+            }
+            let (kind, why) = self.view.refusal(&self.heap, &id).unwrap_or_else(|| {
+                (
+                    RefusalKind::Other,
+                    "no longer applied: refused after the fact".to_owned(),
+                )
+            });
+            self.queued.push_back(SpaceEvent::Withdrawn {
+                entry: key_of(&self.space, &id),
+                kind,
+                why,
+            });
+        }
+        self.applied = now;
     }
 }
 
@@ -916,13 +1118,28 @@ fn alert_of(alert: Alert) -> SpaceAlert {
 #[async_trait::async_trait]
 impl SpaceChanges for NewChanges {
     async fn next(&mut self) -> Option<Result<SpaceEvent, Failure>> {
-        if let Some(members) = self.members.take() {
-            return Some(Ok(SpaceEvent::Members(members)));
+        loop {
+            if let Some(event) = self.queued.pop_front() {
+                return Some(Ok(event));
+            }
+            // Both waits are cancel-safe and a handler runs after they are dropped: nothing is
+            // lost when the caller drops this future. What `get` queued is read before the state
+            // is: the register tells a change before it moves the state, so a wake that finds no
+            // item has read every change told before it.
+            tokio::select! {
+                biased;
+                next = self.items.next() => match self.told(next?) {
+                    Ok(Some(event)) => return Some(Ok(event)),
+                    Ok(None) => {}
+                    Err(failure) => return Some(Err(failure)),
+                },
+                version = self.heap.state_changed(self.seen), if self.state_open => match version {
+                    Some(version) => self.state_moved(version),
+                    // The node stopped or the space was left: the kept side ends with it.
+                    None => self.state_open = false,
+                },
+            }
         }
-        Some(match self.changes.next().await? {
-            Ok(change) => Ok(self.event(change)),
-            Err(e) => Err(failure(e)),
-        })
     }
 }
 

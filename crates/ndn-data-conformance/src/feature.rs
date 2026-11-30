@@ -15,7 +15,7 @@ pub enum Feature {
     WritersAcrossPrefixes,
     /// `share` removing a writer: a cut at what the owner had seen.
     RemovalCut,
-    /// Re-checking accepted versions when a cut arrives (`Change::Withdrawn`).
+    /// Re-checking accepted versions when a cut arrives (`SpaceEvent::Withdrawn`).
     CutRecheck,
     /// Seals: reading only within a version's audience, `DataError::Sealed`.
     Seal,
@@ -31,7 +31,7 @@ pub enum Feature {
     /// context).
     Readmit,
     /// A revocation arriving re-checks what a device accepted from the key: a version outside
-    /// the cut is withdrawn (`Change::Withdrawn`).
+    /// the cut is withdrawn (`SpaceEvent::Withdrawn`).
     RevocationRecheck,
     /// Keys over time: a version's validity does not depend on a clock — an expired
     /// certificate ends nothing, a renewed one continues the key's log.

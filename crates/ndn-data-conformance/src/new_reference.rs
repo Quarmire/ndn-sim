@@ -19,7 +19,7 @@
 //! The revocation cut the root flows sign is `Node::revocation_cut` of the root device's node
 //! ([`Cutter`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -879,13 +879,9 @@ impl Spaces for NewSpaces {
 /// - `get` is never told `Lagged` for a kept value: a slow reader is given each path's current
 ///   head again by the stream itself, so this stream drops no change it would have to say it
 ///   dropped. [`SpaceEvent::Lagged`] is raised only when `get` says it (alerts past 64 unread).
-/// - `get` tells `Withdrawn` for a head it told, and only for that: a reader that never held an
-///   entry has nothing to drop. The neutral [`SpaceEvent::Withdrawn`] is for every entry the
-///   device applied (a cut or a revocation refuses it later), told or not, a superseded one
-///   included, so an entry of the space that `Heap::applied` held and no longer holds is told
-///   withdrawn here when `get` did not tell it, with the reason the alerts give (else `Other`).
-///   It is looked for when `get` tells a withdrawal or a state notice: a withdrawal that `get`
-///   tells nothing of and that no notice accompanies is not seen.
+/// - `get` tells `Withdrawn` for every entry the device applied and a cut or a revocation
+///   refuses later, told or not and a superseded one included (heap.md §10.3 `get` item 5): the
+///   neutral [`SpaceEvent::Withdrawn`] is that notice, with its reason.
 /// - The epoch, readiness and key notices are not told: the neutral stream has no event for them.
 struct NewChanges {
     items: Items,
@@ -895,18 +891,6 @@ struct NewChanges {
     /// The members last told: the first that is held (a watch of a space states what is in
     /// force), then each change of them.
     members: Option<Members>,
-    /// The alerts told.
-    alerts: Vec<Alert>,
-    /// The heads `get` told that it still holds as told: it tells their withdrawal itself.
-    held: HashSet<EntryId>,
-    /// The entries of the space applied when they were last looked at.
-    applied: HashSet<EntryId>,
-    /// The entries told withdrawn and not applied again since.
-    withdrawn: HashSet<EntryId>,
-    /// The entries of the space this device's store holds: the id each packet states, by name.
-    packets: HashMap<Name, (Bytes, EntryId)>,
-    /// Events read ahead of the caller.
-    queued: VecDeque<SpaceEvent>,
 }
 
 /// What the kept item `kept` of `got` says, as `Heap::kept` gives it.
@@ -924,48 +908,13 @@ fn item_of(got: &Got, kept: &Kept) -> Item {
 impl NewChanges {
     /// A watch of `space` over `heap`'s `items`.
     fn begin(view: NewSpaces, space: &Name, heap: Heap, items: Items) -> NewChanges {
-        let mut changes = NewChanges {
+        NewChanges {
             items,
             heap,
             view,
             space: space.clone(),
             members: None,
-            alerts: Vec::new(),
-            held: HashSet::new(),
-            applied: HashSet::new(),
-            withdrawn: HashSet::new(),
-            packets: HashMap::new(),
-            queued: VecDeque::new(),
-        };
-        changes.applied = changes.applied_now();
-        changes
-    }
-
-    /// The entries of the space this device's store holds that `Heap::applied` says are applied.
-    fn applied_now(&mut self) -> HashSet<EntryId> {
-        let mut now = HashSet::new();
-        for (name, wire) in packets(&self.view.run.store) {
-            let Some(parsed) = parse_entry(&name).filter(|p| p.after == 0 && p.space == self.space)
-            else {
-                continue;
-            };
-            let id = match self.packets.get(&name) {
-                Some((held, id)) if *held == wire => id.clone(),
-                _ => {
-                    let id = EntryId {
-                        device: parsed.device,
-                        seq: parsed.seq,
-                        digest: wire::signed_digest(&wire),
-                    };
-                    self.packets.insert(name, (wire, id.clone()));
-                    id
-                }
-            };
-            if self.heap.applied(&id) {
-                now.insert(id);
-            }
         }
-        now
     }
 
     /// What `get` told, as an event.
@@ -974,10 +923,6 @@ impl NewChanges {
         let event = match next {
             Ok(got) => match &got.kind {
                 Kind::Kept(kept) => {
-                    for gone in &kept.supersedes {
-                        self.held.remove(gone);
-                    }
-                    self.held.insert(kept.id.clone());
                     let item = self.view.item(&space, &item_of(&got, kept));
                     if kept.removed {
                         SpaceEvent::Removed(item)
@@ -992,27 +937,16 @@ impl NewChanges {
                     )));
                 }
             },
-            Err(GetNotice::Withdrawn { id, why }) => {
-                self.held.remove(&id);
-                self.withdrawn.insert(id.clone());
-                self.look_for_withdrawn();
-                SpaceEvent::Withdrawn {
-                    entry: key_of(&space, &id),
-                    kind: refusal_kind(&why),
-                    why: why.to_string(),
-                }
-            }
+            Err(GetNotice::Withdrawn { id, why }) => SpaceEvent::Withdrawn {
+                entry: key_of(&space, &id),
+                kind: refusal_kind(&why),
+                why: why.to_string(),
+            },
             Err(GetNotice::Lagged { .. }) => SpaceEvent::Lagged,
             // Heads this stream told that left the head set with no new head (a withdrawal told
             // as `Withdrawn` already): the neutral stream keeps no value per head.
-            Err(GetNotice::HeadsEnded { ids, .. }) => {
-                for gone in &ids {
-                    self.held.remove(gone);
-                }
-                return Ok(None);
-            }
+            Err(GetNotice::HeadsEnded { .. }) => return Ok(None),
             Err(GetNotice::Members(members)) => {
-                self.look_for_withdrawn();
                 // Before the creation is held the layer lists the owner alone: not told.
                 if !self.heap.members_known() || self.members.as_ref() == Some(&members) {
                     return Ok(None);
@@ -1021,14 +955,9 @@ impl NewChanges {
                 SpaceEvent::Members(members_of(members))
             }
             Err(GetNotice::Epoch(_) | GetNotice::Ready(_) | GetNotice::EpochKey(_)) => {
-                self.look_for_withdrawn();
                 return Ok(None);
             }
-            Err(GetNotice::Alert(alert)) => {
-                self.alerts.push(alert.clone());
-                self.look_for_withdrawn();
-                SpaceEvent::Alert(alert_of(alert))
-            }
+            Err(GetNotice::Alert(alert)) => SpaceEvent::Alert(alert_of(alert)),
             Err(GetNotice::KeptEnded { why }) => {
                 return Err(Failure::new(format!("the watch of {space} ended: {why}")));
             }
@@ -1040,36 +969,6 @@ impl NewChanges {
             }
         };
         Ok(Some(event))
-    }
-
-    /// Queue a withdrawal for each entry applied when last looked at and not now, that `get` does
-    /// not tell itself (a head it holds as told): the entries it never told.
-    fn look_for_withdrawn(&mut self) {
-        let now = self.applied_now();
-        self.withdrawn.retain(|id| !now.contains(id));
-        let gone: Vec<EntryId> = self
-            .applied
-            .iter()
-            .filter(|id| !now.contains(*id) && !self.held.contains(*id))
-            .cloned()
-            .collect();
-        for id in gone {
-            if !self.withdrawn.insert(id.clone()) {
-                continue;
-            }
-            let (kind, why) = refusal_of(&self.alerts, &id).unwrap_or_else(|| {
-                (
-                    RefusalKind::Other,
-                    "no longer applied: refused after the fact".to_owned(),
-                )
-            });
-            self.queued.push_back(SpaceEvent::Withdrawn {
-                entry: key_of(&self.space, &id),
-                kind,
-                why,
-            });
-        }
-        self.applied = now;
     }
 }
 
@@ -1124,9 +1023,6 @@ fn alert_of(alert: Alert) -> SpaceAlert {
 impl SpaceChanges for NewChanges {
     async fn next(&mut self) -> Option<Result<SpaceEvent, Failure>> {
         loop {
-            if let Some(event) = self.queued.pop_front() {
-                return Some(Ok(event));
-            }
             // Cancel-safe: the stream loses nothing when the caller drops this future.
             let next = self.items.next().await?;
             match self.told(next) {

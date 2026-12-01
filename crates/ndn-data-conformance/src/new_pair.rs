@@ -8,13 +8,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_app::Consumer;
 use ndn_cert::{ApprovalPolicy, Decision, NamespacePolicies, PolicyInput, Role, TokenDenial};
-use ndn_engine::{EngineBuilder, EngineConfig};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face::local::InProcFace;
 use ndn_heap::Name;
 use ndn_identity::NdncertClient;
 use ndn_invite::{Contact, ShortCode};
 use ndn_namespace::PibContextStore;
-use ndn_namespace::ca_host::{CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
+use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
 use ndn_namespace::host::ContextStore;
 use ndn_namespace::pair::ca::{PairRequest, PairingPolicy, ResolveFuture, Resolver};
 use ndn_namespace::pair::join::{Held, verify};
@@ -28,8 +28,8 @@ use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
 use crate::pair::{
-    CodeDerived, CodeInput, CodeRead, CodeRole, PairHeld, PairNamespace, PairRead, PairRecords,
-    PairRelay, Redeemed,
+    CaListed, CodeDerived, CodeInput, CodeRead, CodeRole, PairHeld, PairNamespace, PairRead,
+    PairRecords, PairRelay, Redeemed,
 };
 
 const HOUR_NS: u64 = 3_600_000_000_000;
@@ -242,6 +242,79 @@ impl PairRecords for NewPairRecords {
         first: &[u8; 32],
         second: &[u8; 32],
     ) -> Result<[Redeemed; 2], String> {
+        let mut ca = RunningCa::start().await?;
+        let token = ca.member_code().await?;
+        let mut ended = Vec::with_capacity(2);
+        for (seed, device) in [(first, "phone"), (second, "tablet")] {
+            ended.push(ca.enroll(seed, device, &token).await);
+        }
+        ca.stop().await;
+        let [first, second]: [Redeemed; 2] = ended
+            .try_into()
+            .map_err(|_| "two requests were made".to_owned())?;
+        Ok([first, second])
+    }
+
+    async fn listed_after_pairing(&self, seed: &[u8; 32]) -> Result<CaListed, String> {
+        let mut ca = RunningCa::start().await?;
+        let token = ca.member_code().await?;
+        ca.host
+            .invites()
+            .create(
+                &ndn_cert::InviteRequest {
+                    role: "member".into(),
+                    ttl_secs: None,
+                    device: Some("tablet".into()),
+                },
+                "the conformance",
+            )
+            .map_err(|e| e.reason)?;
+        let paired = ca.enroll(seed, "phone", &token).await;
+        let listed = ca.listed();
+        ca.stop().await;
+        if !matches!(paired, Redeemed::Issued { .. }) {
+            return Err(format!("the code did not pair: {paired:?}"));
+        }
+        listed
+    }
+}
+
+impl RunningCa {
+    /// `ca/issued-list` and `ca/invite-list` of this CA, as the verbs answer them: revocation
+    /// judged against the newest trust context held for the namespace.
+    fn listed(&self) -> Result<CaListed, String> {
+        let keyring = ndn_security::Keyring::new();
+        if let Some(stored) = self.contexts.newest_stored(&self.ns)? {
+            let (ctx, _) = stored.read?;
+            keyring.adopt(Arc::new(ctx)).map_err(|e| format!("{e:?}"))?;
+        }
+        let now_ms = now_ns() / 1_000_000;
+        let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| e.to_string());
+        Ok(CaListed {
+            issued: json(serde_json::to_value([self
+                .host
+                .issued()
+                .listing(&keyring, now_ms)]))?,
+            invites: json(serde_json::to_value([self.host.invites().listing()]))?,
+        })
+    }
+}
+
+/// A CA of the namespace `/home/bob` confirming every member, run in process: its root made in
+/// a fresh PIB, its client on an in-process face, its person approving every request it shows.
+struct RunningCa {
+    _dir: tempfile::TempDir,
+    ns: Name,
+    contexts: Arc<dyn ContextStore>,
+    host: CaHost,
+    client: NdncertClient,
+    approving: tokio::task::JoinHandle<()>,
+    engine: ForwarderEngine,
+    shutdown: ShutdownHandle,
+}
+
+impl RunningCa {
+    async fn start() -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let pib_root = dir.path();
         let ns: Name = "/home/bob".parse().map_err(|e| format!("{e:?}"))?;
@@ -284,7 +357,7 @@ impl PairRecords for NewPairRecords {
             pairing: PairingPolicy::default(),
             info: "conformance CA".into(),
         };
-        let prepared = PreparedCa::prepare(cfg, contexts, None)
+        let prepared = PreparedCa::prepare(cfg, Arc::clone(&contexts), None)
             .await
             .map_err(|e| e.reason)?;
         let client_face = FaceId(0xC50);
@@ -299,7 +372,37 @@ impl PairRecords for NewPairRecords {
         let host = prepared
             .start(&engine, CancellationToken::new())
             .map_err(|e| e.reason)?;
-        let made = host
+        let approvals = host.approvals().ok_or("the CA takes no approvals")?.clone();
+        // The CA's person approves each request the CA shows.
+        let approving = tokio::spawn(async move {
+            loop {
+                for request in approvals.pending() {
+                    let _ = approvals.decide_locally(
+                        &request.code,
+                        Decision::Approve,
+                        "the conformance",
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let client = NdncertClient::new(Consumer::from_handle(handle), ns.clone());
+        Ok(Self {
+            _dir: dir,
+            ns,
+            contexts,
+            host,
+            client,
+            approving,
+            engine,
+            shutdown,
+        })
+    }
+
+    /// A member pairing code for the device `phone`: its invite token.
+    async fn member_code(&self) -> Result<String, String> {
+        let made = self
+            .host
             .pairing()
             .make(
                 &PairRequest {
@@ -315,72 +418,62 @@ impl PairRecords for NewPairRecords {
         let secret = ShortCode::parse(&made.code, true)
             .map_err(|e| e.to_string())?
             .secret;
-        let token = pair::enrolment_token(&secret, wire::PairRole::Member, made.until);
-        let approvals = host.approvals().ok_or("the CA takes no approvals")?.clone();
-        // The CA's person approves each request the CA shows.
-        let approving = tokio::spawn(async move {
-            loop {
-                for request in approvals.pending() {
-                    let _ = approvals.decide_locally(
-                        &request.code,
-                        Decision::Approve,
-                        "the conformance",
-                    );
+        Ok(pair::enrolment_token(
+            &secret,
+            wire::PairRole::Member,
+            made.until,
+        ))
+    }
+
+    /// One `device-approval` CHALLENGE presenting `token` from the member key of `seed` for
+    /// `device`: what it ended with.
+    async fn enroll(&mut self, seed: &[u8; 32], device: &str, token: &str) -> Redeemed {
+        let key = self
+            .ns
+            .clone()
+            .append("member")
+            .append(device)
+            .append("KEY")
+            .append("k");
+        let signer: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(seed, key));
+        let mut params = serde_json::Map::new();
+        params.insert(
+            ndn_cert::approval::TOKEN_PARAM.into(),
+            serde_json::Value::String(token.to_owned()),
+        );
+        let asked = ndn_cert::client::enroll(
+            &mut self.client,
+            &self.ns,
+            signer,
+            86_400,
+            ndn_cert::approval::DEVICE_APPROVAL,
+            |round| {
+                let params = params.clone();
+                async move {
+                    if round.round > 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok((round.round < 250).then_some(params))
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+        )
+        .await;
+        match asked {
+            Ok(certificate) => Redeemed::Issued { certificate },
+            Err(e) => {
+                let words = e.to_string();
+                Redeemed::Refused {
+                    denial: TokenDenial::of_reason(&words).map_or(words, |d| d.as_str().to_owned()),
+                }
             }
-        });
-        let mut client = NdncertClient::new(Consumer::from_handle(handle), ns.clone());
-        let mut ended = Vec::with_capacity(2);
-        for (seed, device) in [(first, "phone"), (second, "tablet")] {
-            let key = ns
-                .clone()
-                .append("member")
-                .append(device)
-                .append("KEY")
-                .append("k");
-            let signer: Arc<dyn Signer> = Arc::new(Ed25519Signer::from_seed(seed, key));
-            let mut params = serde_json::Map::new();
-            params.insert(
-                ndn_cert::approval::TOKEN_PARAM.into(),
-                serde_json::Value::String(token.clone()),
-            );
-            let asked = ndn_cert::client::enroll(
-                &mut client,
-                &ns,
-                signer,
-                86_400,
-                ndn_cert::approval::DEVICE_APPROVAL,
-                |round| {
-                    let params = params.clone();
-                    async move {
-                        if round.round > 0 {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        Ok((round.round < 250).then_some(params))
-                    }
-                },
-            )
-            .await;
-            ended.push(match asked {
-                Ok(certificate) => Redeemed::Issued { certificate },
-                Err(e) => {
-                    let words = e.to_string();
-                    Redeemed::Refused {
-                        denial: TokenDenial::of_reason(&words)
-                            .map_or(words, |d| d.as_str().to_owned()),
-                    }
-                }
-            });
         }
-        approving.abort();
-        host.stop().await;
-        drop(client);
-        drop(engine);
-        shutdown.shutdown().await;
-        let [first, second]: [Redeemed; 2] = ended
-            .try_into()
-            .map_err(|_| "two requests were made".to_owned())?;
-        Ok([first, second])
+    }
+
+    async fn stop(self) {
+        self.approving.abort();
+        self.host.stop().await;
+        drop(self.client);
+        drop(self.engine);
+        self.shutdown.shutdown().await;
     }
 }

@@ -10,11 +10,12 @@
 //! ([`PairRecords::read`]) and the CA's signature over one ([`PairRecords::sign`]). Every joiner
 //! must also refuse a bad record at the same check (`pairing.md` §6.2), so the surface checks a
 //! record against a code ([`PairRecords::check`], over namespaces made from seeds:
-//! [`PairRecords::namespace`], [`PairRecords::certificate`]), and every CA must redeem a code's
-//! token once ([`PairRecords::redeem_twice`]).
+//! [`PairRecords::namespace`], [`PairRecords::certificate`]), every CA must redeem a code's
+//! token once ([`PairRecords::redeem_twice`]), and its listings after a pairing must answer as
+//! the management verbs are specified ([`PairRecords::listed_after_pairing`]).
 //!
-//! What this surface does **not** express, and `ndn-namespace`'s own tests hold: the CA that makes,
-//! lists and withdraws codes, the joiner's dials and enrolment itself.
+//! What this surface does **not** express, and `ndn-namespace`'s own tests hold: the CA that makes
+//! and withdraws codes, the joiner's dials and enrolment itself.
 
 use std::net::SocketAddr;
 
@@ -142,6 +143,15 @@ pub enum Redeemed {
     },
 }
 
+/// What a CA's listings answer, as the management verbs answer them (`c51`, `c52`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaListed {
+    /// The JSON of `ca/issued-list` (`docs/specs/mgmt-trust.md`, Issued certificates).
+    pub issued: serde_json::Value,
+    /// The JSON of `ca/invite-list` (`docs/specs/mgmt-trust.md`, Invites).
+    pub invites: serde_json::Value,
+}
+
 /// The pairing code's derivations, its records' codec, the CA's signature, the joiner's checks
 /// and the code's one use.
 #[async_trait::async_trait]
@@ -200,4 +210,8 @@ pub trait PairRecords: Send + Sync {
         first: &[u8; 32],
         second: &[u8; 32],
     ) -> Result<[Redeemed; 2], String>;
+    /// A CA of a namespace confirming every member makes a member code and a member invite;
+    /// the key of `seed` pairs by the code, the CA's person approving it: the CA's listings
+    /// then.
+    async fn listed_after_pairing(&self, seed: &[u8; 32]) -> Result<CaListed, String>;
 }

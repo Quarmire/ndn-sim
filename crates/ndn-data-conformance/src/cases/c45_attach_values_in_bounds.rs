@@ -236,8 +236,8 @@ fn variants() -> Vec<Variant> {
         plus_field(&sign, H_LIST, &[0xAB; 64]),
     ));
 
-    // The reasons a channel may end for (CHAN_END: 143, 144, 160, 161), a read (READ_END: 143,
-    // 144, 160, 162, 163, 164), and a checkpoint be refused for.
+    // The reasons a channel may end for (CHAN_END: 143, 144, 160, 161, 165 = WitnessLied), a read
+    // (READ_END: 143, 144, 160, 162, 163, 164), and a checkpoint be refused for.
     let end = golden("CHAN_END");
     for (reason, ok) in [
         (143u16, true),
@@ -247,7 +247,8 @@ fn variants() -> Vec<Variant> {
         (162, false),
         (163, false),
         (164, false),
-        (165, false),
+        (165, true),
+        (166, false),
         (142, false),
     ] {
         let octets = with_field(&end, H_REASON, &nni(u64::from(reason)));

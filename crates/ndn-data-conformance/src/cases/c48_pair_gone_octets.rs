@@ -5,8 +5,10 @@
 //! person which (`pair-used`, `pair-withdrawn`, `pair-expired`) as a fact. The case uses no network.
 //!
 //! The guard: `PairGone` with each reason (1 used, 2 withdrawn, 3 expired) is read as 0x0843 and
-//! written back as the octets given; a reason outside the table, a missing certificate and an
-//! unknown odd field are refused, and an unknown even field is dropped.
+//! written back as the octets given; a reason outside the table, a missing certificate, a
+//! missing context and an unknown odd field are refused, and an unknown even field is dropped.
+//! The context lets the phone judge the certificate against the code's anchor before it reports
+//! the reason as a fact.
 
 use std::time::Duration;
 
@@ -26,8 +28,8 @@ pub(super) const CASE: Case = Case {
     needs: &[Feature::PairRecords],
     model: &[],
     guards: "PairGone with each reason (used, withdrawn, expired) is read as 0x0843 and written \
-             back as given; reason 4, no certificate and an unknown odd field are refused; an \
-             unknown even field is dropped.",
+             back as given; reason 4, no certificate, no context and an unknown odd field are \
+             refused; an unknown even field is dropped.",
     budget: Duration::from_secs(60),
     plan,
     run,
@@ -77,6 +79,13 @@ fn run(w: &World) -> CaseFuture<'_> {
         let refused = [
             ("reason 4", gone(4)),
             ("no certificate", hx("FD0843 04 FD084F 01 01")),
+            (
+                "no context",
+                hx(&format!(
+                    "FD0843 4C FD084F 01 01 FD084D 43 {}",
+                    super::pair_kit::CERT
+                )),
+            ),
             ("an unknown odd field", with_field(&golden, 0x0853, b"x")),
         ];
         for (what, octets) in refused {

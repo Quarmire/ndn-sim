@@ -53,7 +53,7 @@ pub(super) fn anchor() -> [u8; 32] {
 const CTX: &str = "06 38 07 0A 0803616E6E 0803637478 15 03 637478 16 03 1B0100 \
                    17 20 3778FB81A42257972A5D853FC4899E4F8422D2A689ECEC53E91609EADC189F51";
 /// A Data `/ann/CA/KEY/k1` holding `cert`, DigestSha256: the CA certificate it carries.
-const CERT: &str = "06 41 07 12 0803616E6E 08024341 08034B4559 08026B31 15 04 63657274 16 03 1B0100 \
+pub(super) const CERT: &str = "06 41 07 12 0803616E6E 08024341 08034B4559 08026B31 15 04 63657274 16 03 1B0100 \
                     17 20 1FD5E96508AEAEB978469DDBC770EEB4F86B2C262350B635FD22776456E4A49A";
 
 /// `PairHint` with every field: until `U`, member, token then approval, device `phone`, the
@@ -88,10 +88,11 @@ pub(super) fn signed_hint() -> Vec<u8> {
     ))
 }
 
-/// `PairGone` with reason `reason` (1 used, 2 withdrawn, 3 expired) and the certificate.
+/// `PairGone` with reason `reason` (1 used, 2 withdrawn, 3 expired), the context and the
+/// certificate.
 pub(super) fn gone(reason: u8) -> Vec<u8> {
     hx(&format!(
-        "FD0843 4C FD084F 01 {reason:02X} FD084D 43 {CERT}"
+        "FD0843 8A FD084F 01 {reason:02X} FD084B 3A {CTX} FD084D 43 {CERT}"
     ))
 }
 

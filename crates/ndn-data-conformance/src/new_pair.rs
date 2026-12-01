@@ -15,6 +15,7 @@ use ndn_identity::NdncertClient;
 use ndn_invite::{Contact, ShortCode};
 use ndn_namespace::PibContextStore;
 use ndn_namespace::ca_host::{CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
+use ndn_namespace::host::ContextStore;
 use ndn_namespace::pair::ca::{PairRequest, PairingPolicy, ResolveFuture, Resolver};
 use ndn_namespace::pair::join::{Held, verify};
 use ndn_namespace::pair::{self, wire};
@@ -266,7 +267,7 @@ impl PairRecords for NewPairRecords {
         )
         .await
         .map_err(|e| e.to_string())?;
-        let contexts = PibContextStore::new(pib_root);
+        let contexts: Arc<dyn ContextStore> = Arc::new(PibContextStore::new(pib_root));
         let cfg = CaHostConfig {
             identity: ns.clone().append("CA"),
             prefix: ns.clone(),
@@ -283,7 +284,7 @@ impl PairRecords for NewPairRecords {
             pairing: PairingPolicy::default(),
             info: "conformance CA".into(),
         };
-        let prepared = PreparedCa::prepare(cfg, &contexts, None)
+        let prepared = PreparedCa::prepare(cfg, contexts, None)
             .await
             .map_err(|e| e.reason)?;
         let client_face = FaceId(0xC50);
@@ -307,7 +308,6 @@ impl PairRecords for NewPairRecords {
                     created_by: "the conformance".into(),
                     ..Default::default()
                 },
-                &contexts,
                 &NoDns,
             )
             .await

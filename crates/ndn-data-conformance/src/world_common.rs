@@ -1062,7 +1062,8 @@ impl Common {
                 .collect();
             (issued, case.lapsed.clone())
         };
-        let ending = ndn_cert::ending_keys(&held, &issued, host_now_ns() / 1_000_000);
+        // The provider keeps no CA revocation record: only versions revoke here.
+        let ending = ndn_cert::ending_keys(&held, &issued, &|_| None, host_now_ns() / 1_000_000);
         anyhow::ensure!(
             !ending.is_empty(),
             "no key of {ns} ended without a revocation (none of a role needing a cut lapsed, \

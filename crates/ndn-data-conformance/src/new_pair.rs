@@ -294,7 +294,8 @@ impl RunningCa {
             issued: json(serde_json::to_value([self
                 .host
                 .issued()
-                .listing(&keyring, now_ms)]))?,
+                .listing(&keyring, now_ms)
+                .map_err(|e| e.to_string())?]))?,
             invites: json(serde_json::to_value([self.host.invites().listing()]))?,
         })
     }

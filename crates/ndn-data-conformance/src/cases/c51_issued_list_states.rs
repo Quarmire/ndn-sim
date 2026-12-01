@@ -8,8 +8,10 @@
 //! as good. The case pairs one device at the implementation's own CA and reads the listing.
 //!
 //! The guard: every entry has a `state` object tagged by its own `state` field with one of the
-//! six values, carrying that value's fields (instants as integers), and no entry has `revoked`;
-//! the paired device is listed `valid`.
+//! seven values, carrying that value's fields (instants as integers), and no entry has
+//! `revoked`; only a version revokes (`by.kind` `version`), the CA's record alone is
+//! `ca-revoked` (its Data is still accepted, so it is a key to end); the paired device is
+//! listed `valid`.
 
 use std::time::Duration;
 
@@ -27,8 +29,9 @@ pub(super) const CASE: Case = Case {
     needs: &[Feature::PairRecords],
     model: &[],
     guards: "After one device pairs at the implementation's CA, every ca/issued-list entry \
-             carries a state tagged valid, renewing, key-to-end, replaced, lapsed or revoked with \
-             that state's signed fields, none carries revoked, and the paired key is valid.",
+             carries a state tagged valid, renewing, key-to-end, ca-revoked, replaced, lapsed or \
+             revoked (by a version) with that state's signed fields, none carries revoked, and \
+             the paired key is valid.",
     budget: Duration::from_secs(60),
     plan,
     run,
@@ -47,6 +50,7 @@ fn fields(state: &str) -> Option<(&'static [&'static str], &'static [&'static st
         "renewing" => (&["until"], &[]),
         "lapsed" => (&["at"], &[]),
         "key-to-end" => (&["lapsed_at", "held_before"], &[]),
+        "ca-revoked" => (&["held_before"], &[]),
         "replaced" => (&["enrolled", "held_before"], &["by"]),
         "revoked" => (&[], &[]),
         _ => return None,
@@ -77,14 +81,10 @@ fn check_state(key: &str, state: &Value) -> Result<(), Failure> {
             .get("by")
             .and_then(|b| b.get("kind"))
             .and_then(Value::as_str);
-        match by {
-            Some("version") => ensure!(
-                state["by"].get("version").is_some_and(Value::is_u64),
-                "{key}: revoked by a version that is not named: {state}"
-            ),
-            Some("ca") => {}
-            _ => return Err(Failure::new(format!("{key}: revoked by no one: {state}"))),
-        }
+        ensure!(
+            by == Some("version") && state["by"].get("version").is_some_and(Value::is_u64),
+            "{key}: revoked by no named version: {state}"
+        );
     }
     Ok(())
 }

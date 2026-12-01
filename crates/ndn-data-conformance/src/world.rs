@@ -1372,6 +1372,13 @@ impl World {
             .map_err(|e| Failure::new(format!("cannot attach channels: {e:#}")))
     }
 
+    /// The codec of the records that cross an attach link (see [`Provider::attach_records`]).
+    pub fn attach_records(&self) -> Result<Arc<dyn crate::attach::AttachRecords>, Failure> {
+        self.provider
+            .attach_records()
+            .map_err(|e| Failure::new(format!("no attach records: {e:#}")))
+    }
+
     /// `d`'s own signing key, as a hostile program on it holds it (see [`Provider::signer`]).
     pub fn signer(&self, d: Dev) -> Result<Arc<dyn Signer>, Failure> {
         self.provider

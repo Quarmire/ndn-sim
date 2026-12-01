@@ -1073,6 +1073,7 @@ impl Provider for NewReference {
                 | Feature::Crash
                 | Feature::Chain
                 | Feature::Channels
+                | Feature::AttachRecords
         )
     }
 
@@ -1537,6 +1538,10 @@ impl Provider for NewReference {
         device: &DeviceSpec,
     ) -> anyhow::Result<Arc<dyn Channels>> {
         crate::new_channels::NewChannels::attach(self.node_of(device)?)
+    }
+
+    fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {
+        Ok(Arc::new(crate::new_attach::NewAttachRecords))
     }
 
     fn signer(&self, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Signer>> {

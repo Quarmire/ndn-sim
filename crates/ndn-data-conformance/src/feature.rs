@@ -79,6 +79,11 @@ pub enum Feature {
     /// as sealed frames through the forwarders' side tables, fanned out by a relay, and judged
     /// against the sender's signed checkpoints (`Provider::channels`). `ndn-heap` only.
     Channels,
+    /// The records that cross an attach link (`ndn-rs` docs/specs/heap.md §16): their octets read
+    /// and written as the specification fixes them, without a link, a ring or a node
+    /// (`Provider::attach_records`). `ndn-heap` only. It sits in slice 9, the last of the plan: the
+    /// cases are later than the plan and the runner's slices run from 1 to 9.
+    AttachRecords,
 }
 
 impl Feature {
@@ -102,7 +107,7 @@ impl Feature {
             | Feature::Introduction
             | Feature::SelfCertifying => 6,
             Feature::Channels => 8,
-            Feature::Crash | Feature::Chain => 9,
+            Feature::Crash | Feature::Chain | Feature::AttachRecords => 9,
         }
     }
 
@@ -132,6 +137,7 @@ impl Feature {
             Feature::Channels => "channels",
             Feature::Crash => "crash durability",
             Feature::Chain => "chain tip",
+            Feature::AttachRecords => "attach records",
         }
     }
 }

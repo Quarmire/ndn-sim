@@ -16,6 +16,9 @@
 //! (its `adversary` feature seals a frame or a checkpoint as a compromised key holder would),
 //! beside the durability and chain cases (`d9`–`d16`, `q1`–`q6`), which are written over
 //! `Spaces`.
+//! The attach cases (`c43`–`c45`) drive [`AttachRecords`], the codec of the records that cross an
+//! attach link (`ndn-rs` `docs/specs/heap.md` §16): golden octets in, a verdict out; what needs a
+//! link, a ring or a holder is `ndn-heap`'s own tests (`heap.md` §13.10).
 //! The suite once ran on a
 //! second implementation, the `ndn-data` crate; that crate is removed (see
 //! `ndn-rs/docs/specs/history/`) and so are the six cases that only it could run.
@@ -41,6 +44,7 @@
 //! link meets the profile, seeded per link, so a faulty run is as deterministic as a clean one.
 //! Every case must pass on it (spec `docs/specs/history/data-layer-remainder.md` §18).
 
+pub mod attach;
 pub mod case;
 pub mod cases;
 pub mod channel;
@@ -48,6 +52,7 @@ pub mod crash_store;
 pub mod feature;
 pub mod host;
 pub mod invite;
+mod new_attach;
 mod new_channels;
 pub mod new_invite;
 pub mod new_reference;
@@ -58,6 +63,7 @@ pub mod spaces;
 pub mod world;
 pub mod world_common;
 
+pub use attach::{AttachRecords, RecordRead};
 pub use case::{Case, CaseFuture, Failure};
 pub use channel::{ChannelEvent, ChannelEvidence, ChannelItems, ChannelTrust, Channels};
 pub use feature::Feature;

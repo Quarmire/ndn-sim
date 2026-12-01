@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::attach::AttachRecords;
 use crate::channel::Channels;
 use bytes::Bytes;
 use ndn_heap::{Name, Timestamp};
@@ -580,6 +581,13 @@ pub trait Provider: Send + Sync {
     ) -> anyhow::Result<Arc<dyn Channels>> {
         let _ = fabric;
         anyhow::bail!("this provider has no channels on {}", device.name())
+    }
+
+    /// The codec of the records that cross an attach link (`ndn-rs` docs/specs/heap.md §16): it
+    /// needs no device and no node, since a record is octets. A provider without it
+    /// ([`Feature::AttachRecords`]) says so.
+    fn attach_records(&self) -> anyhow::Result<Arc<dyn AttachRecords>> {
+        anyhow::bail!("this provider has no attach records")
     }
 
     /// `device`'s own signing key, as a hostile program on the device holds it: it signs

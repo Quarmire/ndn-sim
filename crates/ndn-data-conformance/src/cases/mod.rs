@@ -52,6 +52,12 @@
 //! `e3` has no case of its own: `c19` and `c20` assert it; `e11` and `e14` have none (a
 //! member's Data under another sender's name never reaches a side table, and the route-id squat
 //! and the caps are engine and heap unit tests), and `c33` and `c36` are unused).
+//! The attach cases (`c43`–`c45`, over `ndn-heap`'s attach codec, which needs no network): every
+//! record of delegated channels is read and written as the specification's octets (`c43`), a
+//! record is read by its table, so a skippable unknown field is dropped and a critical unknown
+//! one, a foreign, repeated or missing field, a record of the wrong length and a retired type are
+//! refused (`c44`), and each value the tables bound is accepted at its limit and refused past it
+//! (`c45`). What needs a link, a ring or a holder is `ndn-heap`'s own tests (heap.md 13.10).
 //! Each file states the story, the devices, and the invariant it asserts.
 //!
 //! Six cases of the earlier two-implementation suite (`p2`, `r2`, `r3`, `r6`, `f3`, `f4`) drove
@@ -60,6 +66,7 @@
 
 use crate::case::Case;
 
+mod attach_kit;
 mod c01_offline_notes;
 mod c02_removed_offline;
 mod c03_stolen_key;
@@ -87,6 +94,9 @@ mod c39_long_names;
 mod c40_clock_stepped_back;
 mod c41_clock_not_ratcheted;
 mod c42_own_emission_in_own_get;
+mod c43_attach_records;
+mod c44_attach_records_by_their_tables;
+mod c45_attach_values_in_bounds;
 mod chain_kit;
 mod channel_kit;
 mod channel_ledger;
@@ -242,6 +252,9 @@ pub const CASES: &[Case] = &[
     c40_clock_stepped_back::CASE,
     c41_clock_not_ratcheted::CASE,
     c42_own_emission_in_own_get::CASE,
+    c43_attach_records::CASE,
+    c44_attach_records_by_their_tables::CASE,
+    c45_attach_values_in_bounds::CASE,
     d8_batched_burst::CASE,
     d9_crash_between_put_and_flush::CASE,
     d10_crash_peer_returns_entries::CASE,

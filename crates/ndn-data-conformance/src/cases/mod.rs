@@ -58,6 +58,10 @@
 //! one, a foreign, repeated or missing field, a record of the wrong length and a retired type are
 //! refused (`c44`), and each value the tables bound is accepted at its limit and refused past it
 //! (`c45`). What needs a link, a ring or a holder is `ndn-heap`'s own tests (heap.md 13.10).
+//! The pairing cases (`c46`–`c48`, over `ndn-namespace`'s pairing code, which needs no network):
+//! a fixed secret and anchor make the golden code, hint token and invite token (`c46`), the CA's
+//! `PairHint` and its signed Data are the golden octets and read by their table (`c47`), and the
+//! gone mark is for each reason (`c48`). The CA and the joiner are `ndn-namespace`'s own tests.
 //! Each file states the story, the devices, and the invariant it asserts.
 //!
 //! Six cases of the earlier two-implementation suite (`p2`, `r2`, `r3`, `r6`, `f3`, `f4`) drove
@@ -97,6 +101,9 @@ mod c42_own_emission_in_own_get;
 mod c43_attach_records;
 mod c44_attach_records_by_their_tables;
 mod c45_attach_values_in_bounds;
+mod c46_pair_code_derivations;
+mod c47_pair_hint_octets;
+mod c48_pair_gone_octets;
 mod chain_kit;
 mod channel_kit;
 mod channel_ledger;
@@ -159,6 +166,7 @@ mod o3_many_writers;
 mod o4_sustained_writes;
 mod o5_lossy_sealed_folder;
 mod p1_put_never_waits;
+mod pair_kit;
 mod q1_equivocation_evidence;
 mod q2_chain_tip;
 mod q3_fold_order;
@@ -255,6 +263,9 @@ pub const CASES: &[Case] = &[
     c43_attach_records::CASE,
     c44_attach_records_by_their_tables::CASE,
     c45_attach_values_in_bounds::CASE,
+    c46_pair_code_derivations::CASE,
+    c47_pair_hint_octets::CASE,
+    c48_pair_gone_octets::CASE,
     d8_batched_burst::CASE,
     d9_crash_between_put_and_flush::CASE,
     d10_crash_peer_returns_entries::CASE,

@@ -84,6 +84,10 @@ pub enum Feature {
     /// (`Provider::attach_records`). `ndn-heap` only. It sits in slice 9, the last of the plan: the
     /// cases are later than the plan and the runner's slices run from 1 to 9.
     AttachRecords,
+    /// The pairing code and its records (`ndn-rs` `ndn_namespace::pair`, SHAPES-R2R3 §4): the
+    /// code's derivations from fixed inputs, the CA's records as golden octets, without a network
+    /// (`Provider::pair_records`). Slice 9, as `AttachRecords`.
+    PairRecords,
 }
 
 impl Feature {
@@ -107,7 +111,7 @@ impl Feature {
             | Feature::Introduction
             | Feature::SelfCertifying => 6,
             Feature::Channels => 8,
-            Feature::Crash | Feature::Chain | Feature::AttachRecords => 9,
+            Feature::Crash | Feature::Chain | Feature::AttachRecords | Feature::PairRecords => 9,
         }
     }
 
@@ -138,6 +142,7 @@ impl Feature {
             Feature::Crash => "crash durability",
             Feature::Chain => "chain tip",
             Feature::AttachRecords => "attach records",
+            Feature::PairRecords => "pairing records",
         }
     }
 }

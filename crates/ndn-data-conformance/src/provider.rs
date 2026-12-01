@@ -590,6 +590,12 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("this provider has no attach records")
     }
 
+    /// The pairing code's derivations and its records' codec (SHAPES-R2R3 §4): no device and no
+    /// node. A provider without it ([`Feature::PairRecords`]) says so.
+    fn pair_records(&self) -> anyhow::Result<Arc<dyn crate::pair::PairRecords>> {
+        anyhow::bail!("this provider has no pairing records")
+    }
+
     /// `device`'s own signing key, as a hostile program on the device holds it: it signs
     /// whatever it is given, past every gate. A provider that cannot hand it out says so.
     fn signer(&self, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Signer>> {

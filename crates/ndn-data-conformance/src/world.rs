@@ -1379,6 +1379,13 @@ impl World {
             .map_err(|e| Failure::new(format!("no attach records: {e:#}")))
     }
 
+    /// The pairing code and its records (see [`Provider::pair_records`]).
+    pub fn pair_records(&self) -> Result<Arc<dyn crate::pair::PairRecords>, Failure> {
+        self.provider
+            .pair_records()
+            .map_err(|e| Failure::new(format!("no pairing records: {e:#}")))
+    }
+
     /// `d`'s own signing key, as a hostile program on it holds it (see [`Provider::signer`]).
     pub fn signer(&self, d: Dev) -> Result<Arc<dyn Signer>, Failure> {
         self.provider

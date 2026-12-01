@@ -57,3 +57,7 @@ ndn-packet = { workspace = true }
 ndn-transport = { workspace = true }
 # The side table of a forwarder, read by the channel cases (`world`).
 ndn-engine = { workspace = true }
+# c50: the CA a pairing code is redeemed at runs in process, its client on an in-process face, its
+# PIB in a scratch directory (`new_pair`).
+ndn-face   = { workspace = true }
+tempfile   = "3"

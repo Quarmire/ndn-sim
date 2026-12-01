@@ -16,8 +16,8 @@ pub struct Case {
     /// `b1`…`b4` and `f1`, `f2` for slice 6's merge rules by name, app-built
     /// operations and merge pieces, and folder members, `i1`…`i13` for joining a folder
     /// by a code, `n1` for people named by their keys, `c19`…`c42` for slice 8's channels,
-    /// `c43`…`c45` for the records of the attach link (the codec alone: no network), `c46`…`c48`
-    /// for the pairing code and its records (`ndn-namespace`; no network),
+    /// `c43`…`c45` for the records of the attach link (the codec alone: no network), `c46`…`c50`
+    /// for the pairing code, its records, the joiner's checks and one use (`ndn-namespace`),
     /// `o1`…`o4` for the open items, `r1`…`r4` for the slice-2 security review (the attacks it
     /// found, and the concurrent share its merge keeps).
     pub id: &'static str,

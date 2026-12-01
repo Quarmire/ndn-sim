@@ -58,10 +58,12 @@
 //! one, a foreign, repeated or missing field, a record of the wrong length and a retired type are
 //! refused (`c44`), and each value the tables bound is accepted at its limit and refused past it
 //! (`c45`). What needs a link, a ring or a holder is `ndn-heap`'s own tests (heap.md 13.10).
-//! The pairing cases (`c46`–`c48`, over `ndn-namespace`'s pairing code, which needs no network):
-//! a fixed secret and anchor make the golden code, hint token and invite token (`c46`), the CA's
-//! `PairHint` and its signed Data are the golden octets and read by their table (`c47`), and the
-//! gone mark is for each reason (`c48`). The CA and the joiner are `ndn-namespace`'s own tests.
+//! The pairing cases (`c46`–`c50`, over `ndn-namespace`'s pairing code; the first four need no
+//! network): a fixed secret and anchor make the golden code, hint token and invite token (`c46`),
+//! the CA's `PairHint` and its signed Data are the golden octets and read by their table (`c47`),
+//! the gone mark is for each reason (`c48`), a corpus of bad records is refused at the first check
+//! of the joiner's order (`c49`), and a code's token is redeemed once by the implementation's own
+//! CA (`c50`). The joiner's dials and enrolment are `ndn-namespace`'s own tests.
 //! Each file states the story, the devices, and the invariant it asserts.
 //!
 //! Six cases of the earlier two-implementation suite (`p2`, `r2`, `r3`, `r6`, `f3`, `f4`) drove
@@ -104,6 +106,8 @@ mod c45_attach_values_in_bounds;
 mod c46_pair_code_derivations;
 mod c47_pair_hint_octets;
 mod c48_pair_gone_octets;
+mod c49_pair_refusal_order;
+mod c50_pair_one_use;
 mod chain_kit;
 mod channel_kit;
 mod channel_ledger;
@@ -266,6 +270,8 @@ pub const CASES: &[Case] = &[
     c46_pair_code_derivations::CASE,
     c47_pair_hint_octets::CASE,
     c48_pair_gone_octets::CASE,
+    c49_pair_refusal_order::CASE,
+    c50_pair_one_use::CASE,
     d8_batched_burst::CASE,
     d9_crash_between_put_and_flush::CASE,
     d10_crash_peer_returns_entries::CASE,

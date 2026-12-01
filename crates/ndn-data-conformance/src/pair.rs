@@ -7,10 +7,14 @@
 //! once spent) is a TLV of the block 0x0840–0x085F (`docs/specs/README.md`). An implementation of
 //! either end must derive and write the same bytes as any other, so the neutral surface is the
 //! code's derivations ([`PairRecords::derive`], [`PairRecords::read_code`]), the records' codec
-//! ([`PairRecords::read`]) and the CA's signature over one ([`PairRecords::sign`]).
+//! ([`PairRecords::read`]) and the CA's signature over one ([`PairRecords::sign`]). Every joiner
+//! must also refuse a bad record at the same check (`pairing.md` §6.2), so the surface checks a
+//! record against a code ([`PairRecords::check`], over namespaces made from seeds:
+//! [`PairRecords::namespace`], [`PairRecords::certificate`]), and every CA must redeem a code's
+//! token once ([`PairRecords::redeem_twice`]).
 //!
 //! What this surface does **not** express, and `ndn-namespace`'s own tests hold: the CA that makes,
-//! lists and withdraws codes, the joiner's checks in their order, and enrolment itself.
+//! lists and withdraws codes, the joiner's dials and enrolment itself.
 
 use std::net::SocketAddr;
 
@@ -88,7 +92,58 @@ pub enum PairRead {
     },
 }
 
-/// The pairing code's derivations, its records' codec and the CA's signature.
+/// A relay a namespace's trust context lists.
+#[derive(Clone, Debug)]
+pub struct PairRelay {
+    /// Its device name.
+    pub device: Name,
+    /// SHA-256 of its public key, when the context lists one.
+    pub key: Option<[u8; 32]>,
+    /// Where to dial it, `host:port`.
+    pub endpoint: String,
+}
+
+/// A namespace an implementation made from seeds (`c49`): its root, the CA it certified and
+/// its trust context.
+#[derive(Clone, Debug)]
+pub struct PairNamespace {
+    /// The trust context's signed Data (version 1), listing the relays asked for.
+    pub context: Vec<u8>,
+    /// The CA's certificate Data, issued by the root, valid now.
+    pub ca_cert: Vec<u8>,
+    /// The CA's key name: `/<ns>/CA/KEY/<id>`.
+    pub ca_key: Name,
+    /// SHA-256 of the root's public key.
+    pub anchor: [u8; 32],
+}
+
+/// What the joiner holds, for check 7 (`c49`).
+#[derive(Clone, Debug, Default)]
+pub struct PairHeld {
+    /// `(namespace, anchor fingerprint)` of each context held.
+    pub contexts: Vec<(Name, [u8; 32])>,
+    /// `(namespace, identity)` of each identity the device is certified as.
+    pub members: Vec<(Name, Name)>,
+}
+
+/// What one CHALLENGE presenting a code's token ended with (`c50`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Redeemed {
+    /// A certificate was issued.
+    Issued {
+        /// The certificate's name.
+        certificate: Name,
+    },
+    /// Refused; `denial` is the CA's stable denial code (`invite-redeemed`, …), or its words
+    /// when it names none.
+    Refused {
+        /// The denial.
+        denial: String,
+    },
+}
+
+/// The pairing code's derivations, its records' codec, the CA's signature, the joiner's checks
+/// and the code's one use.
 #[async_trait::async_trait]
 pub trait PairRecords: Send + Sync {
     /// The code and the tokens `input` makes.
@@ -106,4 +161,43 @@ pub trait PairRecords: Send + Sync {
         seed: &[u8; 32],
         key_name: &Name,
     ) -> Result<Vec<u8>, String>;
+    /// A Data `name` holding any `content`, signed so: what a damaged or forged answer is.
+    async fn sign_content(
+        &self,
+        name: &Name,
+        content: &[u8],
+        seed: &[u8; 32],
+        key_name: &Name,
+    ) -> Result<Vec<u8>, String>;
+    /// The namespace `ns`: a root of Ed25519 seed `anchor_seed` (self-signed), the CA
+    /// `/<ns>/CA` of seed `ca_seed` it certified, and its trust context listing `relays`.
+    async fn namespace(
+        &self,
+        ns: &Name,
+        anchor_seed: &[u8; 32],
+        ca_seed: &[u8; 32],
+        relays: &[PairRelay],
+    ) -> Result<PairNamespace, String>;
+    /// A certificate of `key` (the Ed25519 key of `subject_seed`) issued by the key of
+    /// `issuer_seed` named `issuer_key`: valid now, or `expired` (its validity ended a day ago).
+    async fn certificate(
+        &self,
+        key: &Name,
+        subject_seed: &[u8; 32],
+        issuer_seed: &[u8; 32],
+        issuer_key: &Name,
+        expired: bool,
+    ) -> Result<Vec<u8>, String>;
+    /// The joiner's checks of `data`, the answer to the record name of the pairing code
+    /// `code`, at `now` (Unix seconds) for a device holding `held`: `Err` names the first check
+    /// (1–7) that fails.
+    async fn check(&self, code: &str, data: &[u8], now: u64, held: &PairHeld) -> Result<(), u8>;
+    /// A CA of a namespace confirming every member makes a member code; two CHALLENGEs
+    /// (`device-approval`) present its token, from the keys of `first` and `second`, the CA's
+    /// person approving each request it shows: what each ended with.
+    async fn redeem_twice(
+        &self,
+        first: &[u8; 32],
+        second: &[u8; 32],
+    ) -> Result<[Redeemed; 2], String>;
 }

@@ -90,7 +90,9 @@ pub(super) fn signed_hint() -> Vec<u8> {
 
 /// `PairGone` with reason `reason` (1 used, 2 withdrawn, 3 expired) and the certificate.
 pub(super) fn gone(reason: u8) -> Vec<u8> {
-    hx(&format!("FD0843 4C FD084F 01 {reason:02X} FD084D 43 {CERT}"))
+    hx(&format!(
+        "FD0843 4C FD084F 01 {reason:02X} FD084D 43 {CERT}"
+    ))
 }
 
 /// `record` with one more field `(typ, value)` at its end, the outer length grown to match (the

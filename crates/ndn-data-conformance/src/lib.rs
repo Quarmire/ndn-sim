@@ -19,8 +19,9 @@
 //! The attach cases (`c43`–`c45`) drive [`AttachRecords`], the codec of the records that cross an
 //! attach link (`ndn-rs` `docs/specs/heap.md` §16): golden octets in, a verdict out; what needs a
 //! link, a ring or a holder is `ndn-heap`'s own tests (`heap.md` §13.10).
-//! The pairing cases (`c46`–`c48`) drive [`PairRecords`], `ndn-namespace`'s pairing code: fixed
-//! inputs in, golden bytes out.
+//! The pairing cases (`c46`–`c50`) drive [`PairRecords`], `ndn-namespace`'s pairing code: fixed
+//! inputs in, golden bytes out; bad records refused at the first failing check; a token redeemed
+//! once.
 //! The suite once ran on a
 //! second implementation, the `ndn-data` crate; that crate is removed (see
 //! `ndn-rs/docs/specs/history/`) and so are the six cases that only it could run.
@@ -73,7 +74,10 @@ pub use channel::{ChannelEvent, ChannelEvidence, ChannelItems, ChannelTrust, Cha
 pub use feature::Feature;
 pub use invite::{GrantEvent, GrantLog, JoinedList};
 pub use new_reference::NewReference;
-pub use pair::{CodeDerived, CodeInput, CodeRead, CodeRole, PairRead, PairRecords};
+pub use pair::{
+    CodeDerived, CodeInput, CodeRead, CodeRole, PairHeld, PairNamespace, PairRead, PairRecords,
+    PairRelay, Redeemed,
+};
 pub use provider::{Certs, DeviceSpec, Grants, Image, NodeRole, Provider, Tally};
 pub use report::{CaseResult, Cost, NetworkReport, Report, Status};
 pub use runner::{Network, differences, run_all, run_case, run_only};

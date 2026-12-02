@@ -359,7 +359,7 @@ impl RunningCa {
             pairing: PairingPolicy::default(),
             info: "conformance CA".into(),
         };
-        let prepared = PreparedCa::prepare(cfg, Arc::clone(&contexts), None)
+        let prepared = PreparedCa::prepare(cfg, Arc::clone(&contexts), None, None)
             .await
             .map_err(|e| e.reason)?;
         let client_face = FaceId(0xC50);

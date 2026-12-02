@@ -500,18 +500,7 @@ async fn cmd_serve(
 
     // Require signed Interests on the NDN control surface (authenticated actuation).
     if let Some(ref path) = require_signed {
-        // A lab host has no OS keychain built in: its control key is kept in a
-        // file, recorded in the PIB (`custody.toml new_keys`) before the first key.
-        let pib = ndn_security::FilePib::new(path, None)
-            .map_err(|e| anyhow::anyhow!("open control PIB {path:?}: {e}"))?;
-        if pib
-            .new_keys()
-            .map_err(|e| anyhow::anyhow!("control PIB {path:?}: {e}"))?
-            .is_none()
-        {
-            pib.set_new_keys(ndn_security::KeyStore::File)
-                .map_err(|e| anyhow::anyhow!("control PIB {path:?}: {e}"))?;
-        }
+        control_pib(path)?;
         let kc = ndn_security::KeyChain::open_or_create(path, "/ndn-lab/control", None)
             .map_err(|e| anyhow::anyhow!("open control keychain {path:?}: {e}"))?;
         eprintln!(
@@ -785,4 +774,72 @@ fn cmd_gen(
         None => print!("{toml}"),
     }
     Ok(())
+}
+
+/// The control PIB at `path`, ready for its control key. A lab host has no
+/// OS keychain built in, so its control key is kept in a file: a PIB the
+/// lab makes records `file` (`custody.toml new_keys`) before the first key;
+/// an existing PIB must record its store already — nothing rewrites the
+/// owner's choice — and one that records none is refused with what to do.
+fn control_pib(path: &std::path::Path) -> Result<()> {
+    if !path.join("keys").exists() {
+        ndn_security::FilePib::create(path, None, ndn_security::KeyStore::File)
+            .map_err(|e| anyhow::anyhow!("create control PIB {path:?}: {e}"))?;
+        return Ok(());
+    }
+    let recorded = ndn_security::FilePib::open(path, None)
+        .and_then(|pib| pib.new_keys())
+        .map_err(|e| anyhow::anyhow!("control PIB {path:?}: {e}"))?;
+    if recorded.is_none() {
+        let refusal = ndn_security::KeyStoreRefusal::NoDefault {
+            pib: path.display().to_string(),
+            reason: "ndn-lab builds in no OS keychain".into(),
+        };
+        anyhow::bail!("no-default-key-store: {refusal}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(what: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ndn-lab-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A PIB the lab is given that records no store for new keys is refused
+    /// with what to do, and left unrecorded: nothing rewrites its choice.
+    #[test]
+    fn a_given_pib_without_a_policy_is_refused_and_left_alone() {
+        let dir = scratch("given");
+        ndn_security::FilePib::new(&dir, None).unwrap();
+        let err = control_pib(&dir).unwrap_err().to_string();
+        assert!(err.contains("no-default-key-store"), "{err}");
+        assert_eq!(
+            ndn_security::FilePib::open(&dir, None)
+                .unwrap()
+                .new_keys()
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PIB the lab makes itself records `file`.
+    #[test]
+    fn a_pib_the_lab_makes_records_file() {
+        let dir = scratch("made");
+        control_pib(&dir).unwrap();
+        assert_eq!(
+            ndn_security::FilePib::open(&dir, None)
+                .unwrap()
+                .new_keys()
+                .unwrap(),
+            Some(ndn_security::KeyStore::File)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

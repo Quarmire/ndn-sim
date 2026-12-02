@@ -260,6 +260,31 @@ impl ContextStore for FirstVersion {
     fn stored_cut_manifests(&self, _namespace: &Name) -> Result<Vec<bytes::Bytes>, String> {
         Ok(Vec::new())
     }
+
+    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+        Err(format!(
+            "{namespace}'s offline genesis is not marked here: this store keeps version 1 only"
+        ))
+    }
+
+    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
+
+    fn clear_offline_genesis(&self, _namespace: &Name) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
+        Err(format!(
+            "{namespace} is not forgotten here: the conformance provider keeps every version its \
+             roots sign"
+        ))
+    }
+
+    fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// A host's adoption of a namespace for a data layer's judging of one space alone: fetched by
@@ -373,15 +398,30 @@ impl Common {
             .context("prepare lists the hub first")
     }
 
-    /// The newest signed version of `ns`'s trust context, as its root signed it.
-    pub(crate) fn anchor(&self, ns: &Name, device: &Name) -> anyhow::Result<bytes::Bytes> {
-        self.case
-            .lock()
-            .expect("the provider's lock")
+    /// What `device` presents of `ns` in an introduction: the newest signed version of its trust
+    /// context, as its root signed it, and — for a self-certifying namespace — the versions
+    /// before it from version 1, oldest first (its lineage, invite.md §9.3 step 2).
+    pub(crate) fn anchor(&self, ns: &Name, device: &Name) -> anyhow::Result<ndn_invite::Anchor> {
+        let case = self.case.lock().expect("the provider's lock");
+        let versions = case
             .namespaces
             .get(ns)
-            .and_then(|n| n.versions.last().cloned())
-            .with_context(|| format!("{device}'s namespace {ns} is no namespace of this case"))
+            .map(|n| n.versions.as_slice())
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("{device}'s namespace {ns} is no namespace of this case"))?;
+        let (context, earlier) = versions.split_last().expect("not empty");
+        let self_certifying = matches!(
+            ndn_security::self_certifying::self_certifying_digest(ns),
+            Ok(Some(_))
+        );
+        Ok(ndn_invite::Anchor {
+            context: context.clone(),
+            lineage: if self_certifying {
+                earlier.to_vec()
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     /// Carry and route a person's sync group on `node`: the group is carried with the multicast

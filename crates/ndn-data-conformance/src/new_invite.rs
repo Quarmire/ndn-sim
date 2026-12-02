@@ -18,14 +18,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
-use bytes::Bytes;
 use ndn_cert::AnchorLink;
 use ndn_heap::Name;
 use ndn_heap::{HeapError, NextStep, Timestamp};
 use ndn_invite::{
-    Adopting, Code, Contact, Departure, Dialing, FirstDialing, Grant, Host, IntroRefusal,
-    InviteError, Joined, JoinedFolder, LinkHint, Offer, Role, ShortCode, ShortError, hint_name,
-    hint_token, introduction_prefixes, parse_offer_name,
+    Adopting, Adoption, Anchor, Code, Contact, Departure, Dialing, FirstDialing, Grant, Host,
+    IntroRefusal, InviteError, Joined, JoinedFolder, LinkHint, Offer, Role, ShortCode, ShortError,
+    hint_name, hint_token, introduction_prefixes, parse_offer_name,
 };
 use ndn_security::{Validator, anchor_fingerprint};
 use ndn_trust_envelope::words::WORD_COUNT as WORDS_FORM_WORDS;
@@ -283,19 +282,20 @@ pub fn carried_by_name(code: &str) -> Vec<Name> {
 }
 
 /// What a device's host does for introductions (`Invites::start`'s host): it gives its
-/// namespace's signed trust context as its anchor, and adopts another person's anchor link into
-/// its node's validator through its node's engine, as the daemon does
-/// (`ndn_identity::adopt_anchor_link_via_engine`): an inline context checked against the link's
-/// expected fingerprint, a self-certifying namespace not held adopted by name (its inline version
-/// 1 only compared with the fetched one) — after which its node carries that person's sync group
-/// and routes it over its link to the hub, as a daemon's link library does on the trust event.
-/// Its link layer is the stand-in of [`IntroduceCore`].
+/// namespace's signed trust context, with its lineage when self-certifying, as its anchor, and
+/// adopts another person's anchor link into its node's validator with no network, as a host
+/// does (`ndn_cert::adopt_introduced`): a namespace held kept when its anchor is the link's, a
+/// self-certifying namespace not held taken from the lineage the introduction carried checked
+/// against its name, any other from the link's inline context — after which its node carries
+/// that person's sync group and routes it over its link to the hub, as a daemon's link library
+/// does on the trust event. Its link layer is the stand-in of [`IntroduceCore`].
 pub struct Stand {
-    /// The newest signed version of its namespace's trust context when the layer started.
-    pub anchor: Bytes,
+    /// The newest signed version of its namespace's trust context when the layer started, and
+    /// its lineage.
+    pub anchor: Anchor,
     /// Its node's validator.
     pub validator: Arc<Validator>,
-    /// Its node's engine, the network an adoption fetches over.
+    /// Its node's engine.
     pub engine: ndn_app::ForwarderEngine,
     /// Carry and route a newly adopted person's sync group.
     pub route: Route,
@@ -311,7 +311,7 @@ pub struct Stand {
 }
 
 impl Host for Stand {
-    fn anchor(&self) -> Option<Bytes> {
+    fn anchor(&self) -> Option<Anchor> {
         Some(self.anchor.clone())
     }
 
@@ -377,19 +377,10 @@ impl Host for Stand {
         self.core.revoked(*key, folder);
     }
 
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a> {
+    fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a> {
         Box::pin(async move {
-            let TrustEnvelope::Anchor {
-                namespace: Some(ns),
-                fingerprint: Some(fingerprint),
-                ..
-            } = link
-            else {
-                return Err("not an anchor link naming its namespace and fingerprint".into());
-            };
-            let ns: Name = ns
-                .parse()
-                .map_err(|_| format!("the anchor link names {ns}, which is no name"))?;
+            let link = AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+            let ns = link.namespace.clone();
             let keyring = self.validator.keyring();
             match keyring
                 .contexts()
@@ -400,7 +391,7 @@ impl Host for Stand {
                     if held
                         .anchors()
                         .iter()
-                        .any(|a| anchor_fingerprint(a.value()) == *fingerprint) =>
+                        .any(|a| anchor_fingerprint(a.value()) == link.expected_fingerprint) =>
                 {
                     Ok(())
                 }
@@ -408,8 +399,13 @@ impl Host for Stand {
                     "this node trusts {ns} under another anchor than the link's"
                 )),
                 None => {
-                    let link = AnchorLink::from_envelope(link).map_err(|e| e.to_string())?;
-                    ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link)
+                    let lineage = adoption
+                        .lineage()
+                        .iter()
+                        .map(|wire| ndn_packet::Data::decode(wire.clone()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("a version of the lineage is no Data: {e}"))?;
+                    ndn_cert::adopt_introduced(keyring, &link, &lineage)
                         .await
                         .map_err(|e| e.to_string())?;
                     (self.route)(&ns);

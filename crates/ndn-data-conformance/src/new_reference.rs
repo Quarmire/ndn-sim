@@ -300,6 +300,7 @@ impl NewReference {
             core,
             hint,
             carried: Mutex::default(),
+            marks: Mutex::default(),
         }))
     }
 

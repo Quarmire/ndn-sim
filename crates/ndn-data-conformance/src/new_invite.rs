@@ -94,6 +94,7 @@ pub fn refusal(why: &IntroRefusal) -> InviteRefusal {
         IntroRefusal::WrongProof { left } => InviteRefusal::WrongProof { left: *left },
         IntroRefusal::Forged => InviteRefusal::Forged,
         IntroRefusal::Conflict => InviteRefusal::Conflict,
+        IntroRefusal::TooLarge => InviteRefusal::TooLarge,
         IntroRefusal::InviterConflict { inviter, why } => InviteRefusal::InviterConflict {
             inviter: inviter.clone(),
             why: why.clone(),
@@ -308,6 +309,10 @@ pub struct Stand {
     /// The links up that carry an inviter's introduction prefixes in transit, by the inviter's
     /// device and the key the link proved, one entry for each link a dial made.
     pub carried: Mutex<Vec<(Name, [u8; 32])>>,
+    /// The offline marks of the people adopted from an introduction (`ndn_cert::adopt_introduced`):
+    /// kept as long as their adoption, the node's run; the stand never refreshes another person,
+    /// so a mark is never confirmed here.
+    pub marks: Mutex<Vec<ndn_cert::OfflineMark>>,
 }
 
 impl Host for Stand {
@@ -378,8 +383,9 @@ impl Host for Stand {
     }
 
     fn adopt<'a>(&'a self, adoption: &'a Adoption) -> Adopting<'a> {
+        use ndn_namespace::keep::adopt_refusal;
         Box::pin(async move {
-            let link = AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+            let link = AnchorLink::from_envelope(adoption.link()).map_err(|e| adopt_refusal(&e))?;
             let ns = link.namespace.clone();
             let keyring = self.validator.keyring();
             match keyring
@@ -395,19 +401,31 @@ impl Host for Stand {
                 {
                     Ok(())
                 }
-                Some(_) => Err(format!(
-                    "this node trusts {ns} under another anchor than the link's"
-                )),
+                Some(_) => Err(ndn_cert::report::TrustRefusal::new(
+                    ndn_cert::report::code::DIFFERENT_ROOT,
+                    format!("this node trusts {ns} under another anchor than the link's"),
+                )
+                .with("namespace", &ns)),
                 None => {
                     let lineage = adoption
                         .lineage()
                         .iter()
                         .map(|wire| ndn_packet::Data::decode(wire.clone()))
                         .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| format!("a version of the lineage is no Data: {e}"))?;
-                    ndn_cert::adopt_introduced(keyring, &link, &lineage)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| {
+                            adopt_refusal(&ndn_cert::AdoptError::BadData(format!(
+                                "a version of the lineage is no Data: {e}"
+                            )))
+                        })?;
+                    ndn_cert::adopt_introduced(keyring, &link, &lineage, |mark| {
+                        self.marks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(mark.clone());
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| adopt_refusal(&e))?;
                     (self.route)(&ns);
                     Ok(())
                 }

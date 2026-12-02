@@ -97,6 +97,8 @@ pub enum InviteRefusal {
     /// The asker's namespace overlaps one the inviter's device trusts, or is one no introduction
     /// brings; or its credentials do not hold under it.
     Conflict,
+    /// The inviter's acceptance would take more than one packet: nothing was done.
+    TooLarge,
     /// The inviter's namespace, judged by the joiner, overlaps one its device already trusts or
     /// is its own, or is one no introduction brings. Nothing of it was adopted.
     InviterConflict {

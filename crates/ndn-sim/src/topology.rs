@@ -476,7 +476,7 @@ impl Simulation {
                                 profile.label
                             )
                         })?;
-                        ndn_config::boot::load_identity(&c.cfg, std::path::Path::new(pib))
+                        ndn_config::boot::load_identity(&c.cfg, std::path::Path::new(pib), None)
                             .map_err(|e| {
                                 anyhow::anyhow!("{}: load [security] identity: {e}", profile.label)
                             })?

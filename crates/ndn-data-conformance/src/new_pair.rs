@@ -320,7 +320,8 @@ impl RunningCa {
         let pib_root = dir.path();
         let ns: Name = "/home/bob".parse().map_err(|e| format!("{e:?}"))?;
         ndn_cert::init_namespace_in_pib_with(
-            &FilePib::new(pib_root).map_err(|e| e.to_string())?,
+            &FilePib::create(pib_root, None, ndn_security::KeyStore::File)
+                .map_err(|e| e.to_string())?,
             &ns,
             "desk",
             false,

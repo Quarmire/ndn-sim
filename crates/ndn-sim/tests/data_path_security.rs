@@ -53,7 +53,7 @@ fn cert_wire(subject: &Ed25519Signer, issuer: &Ed25519Signer) -> Bytes {
 /// A PIB as an operator provisions a fleet node: its identity key, plus the fleet root
 /// certificate as its trust anchor (`ndn-sec anchor add`).
 fn provision_pib(dir: &Path, root: &Ed25519Signer) {
-    let pib = FilePib::new(dir).unwrap();
+    let pib = FilePib::create(dir, None, ndn_security::KeyStore::File).unwrap();
     pib.generate_ed25519(&name(NODE_KEY)).unwrap();
     let anchor = Certificate::decode(&Data::decode(cert_wire(root, root)).unwrap()).unwrap();
     pib.add_trust_anchor(&anchor.name, &anchor).unwrap();

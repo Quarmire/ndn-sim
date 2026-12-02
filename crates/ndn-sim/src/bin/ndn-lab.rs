@@ -500,7 +500,19 @@ async fn cmd_serve(
 
     // Require signed Interests on the NDN control surface (authenticated actuation).
     if let Some(ref path) = require_signed {
-        let kc = ndn_security::KeyChain::open_or_create(path, "/ndn-lab/control")
+        // A lab host has no OS keychain built in: its control key is kept in a
+        // file, recorded in the PIB (`custody.toml new_keys`) before the first key.
+        let pib = ndn_security::FilePib::new(path, None)
+            .map_err(|e| anyhow::anyhow!("open control PIB {path:?}: {e}"))?;
+        if pib
+            .new_keys()
+            .map_err(|e| anyhow::anyhow!("control PIB {path:?}: {e}"))?
+            .is_none()
+        {
+            pib.set_new_keys(ndn_security::KeyStore::File)
+                .map_err(|e| anyhow::anyhow!("control PIB {path:?}: {e}"))?;
+        }
+        let kc = ndn_security::KeyChain::open_or_create(path, "/ndn-lab/control", None)
             .map_err(|e| anyhow::anyhow!("open control keychain {path:?}: {e}"))?;
         eprintln!(
             "ndn-lab: NDN control requires signed Interests (trust {})",

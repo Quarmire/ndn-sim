@@ -189,7 +189,7 @@ impl NewReference {
         let cancel = CancellationToken::new();
         let transport = Transport {
             node: engine.app_node(cancel.child_token()),
-            sync: engine.app_face(cancel.child_token()),
+            sync: engine.app_face(cancel.child_token()).connection,
         };
         let clock = fabric.node_clock(node)?;
         let route = self.common.route(fabric, node)?;

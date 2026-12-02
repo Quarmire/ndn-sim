@@ -602,7 +602,11 @@ impl Common {
             let (face, publisher) =
                 ndn_namespace::publish::prepare(&genesis, engine.faces().alloc_id());
             engine.add_face(face, CancellationToken::new());
-            let published = publisher.spawn(&engine);
+            let published = publisher.spawn(
+                &engine,
+                CancellationToken::new(),
+                &tokio_util::task::TaskTracker::new(),
+            );
             let held = contexts
                 .iter()
                 .find(|c| *c.namespace() == spec.person)
@@ -619,6 +623,7 @@ impl Common {
                 &[],
                 validator.keyring(),
                 CancellationToken::new(),
+                &tokio_util::task::TaskTracker::new(),
             ));
         }
         // Every device holds every person's namespace (a stranger only its own), and its link to

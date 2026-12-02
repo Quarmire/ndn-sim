@@ -59,7 +59,7 @@ impl FrameTap {
                 ))
             })?;
         let before = engine.faces().face_ids();
-        let conn = engine.app_face(CancellationToken::new());
+        let conn = engine.app_face(CancellationToken::new()).connection;
         let face = engine
             .faces()
             .face_ids()

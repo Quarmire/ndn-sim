@@ -529,6 +529,7 @@ impl Net {
             .engine_of(self.specs[d.0].node)
             .expect("every device is a node")
             .app_face(cancel)
+            .connection
     }
 
     /// An app of `d`'s own on its node: a raw face to its forwarder, for packets a case makes
@@ -538,6 +539,7 @@ impl Net {
             .engine_of(self.specs[d.0].node)
             .expect("every device is a node")
             .app_face(CancellationToken::new())
+            .connection
     }
 
     /// A tap on the hub, the relay between every two devices: from now on it receives a copy of
@@ -553,7 +555,7 @@ impl Net {
                 .expect("every device is linked to the hub");
             engine.fib().add_nexthop(prefix, link, 0);
         }
-        let conn = engine.app_face(CancellationToken::new());
+        let conn = engine.app_face(CancellationToken::new()).connection;
         conn.register_prefix(prefix)
             .await
             .expect("an in-process face routes any prefix");
@@ -616,7 +618,7 @@ impl Net {
         // sync group under a routed namespace must reach the link), which would leave `prefix`
         // reaching the link as well. This one is meant to shadow them.
         let before = engine.faces().face_ids();
-        let sink = engine.app_face(CancellationToken::new());
+        let sink = engine.app_face(CancellationToken::new()).connection;
         let face = engine
             .faces()
             .face_ids()

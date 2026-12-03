@@ -131,6 +131,7 @@ pub fn heap_kind(e: &HeapError) -> &'static str {
         HeapError::Refused { .. } => "Refused",
         HeapError::BadRequest { .. } => "BadRequest",
         HeapError::Local { .. } => "Local",
+        HeapError::HalfHandedOver { .. } => "HalfHandedOver",
     }
 }
 

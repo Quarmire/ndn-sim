@@ -29,9 +29,9 @@ pub(super) const CASE: Case = Case {
     needs: &[Feature::PairRecords],
     model: &[],
     guards: "The golden PairHint (every field, and the required ones only) is read as 0x0841 and \
-             written back as given; unknown even fields are dropped, unknown odd ones, repeats, \
-             missing fields, an admin or node role and trailing octets refused; the CA's signed \
-             Data of it is the golden Data.",
+             written back as given; a node role (3) is read and written back; unknown even fields \
+             are dropped, unknown odd ones, repeats, missing fields, an admin (0) or unknown (4) \
+             role and trailing octets refused; the CA's signed Data of it is the golden Data.",
     budget: Duration::from_secs(60),
     plan,
     run,
@@ -93,6 +93,17 @@ fn run(w: &World) -> CaseFuture<'_> {
         role_admin[at + 4] = 0;
         let mut role_node = role_admin.clone();
         role_node[at + 4] = 3;
+        let mut role_unknown = role_admin.clone();
+        role_unknown[at + 4] = 4;
+        match pairing.read(&role_node) {
+            PairRead::Record { number, canonical } => ensure!(
+                number == PAIR_HINT && canonical == role_node,
+                "role 3 (node) was written back as [{}], not [{}]",
+                hex(&canonical),
+                hex(&role_node)
+            ),
+            other => return Err(Failure::new(format!("role 3 (node): {other:?}"))),
+        }
         let mut trailing = golden.clone();
         trailing.push(0);
         let refused = [
@@ -102,7 +113,7 @@ fn run(w: &World) -> CaseFuture<'_> {
             ),
             ("PairCaCert twice", with_field(&golden, 0x084D, &cert_field)),
             ("role 0", role_admin),
-            ("role 3", role_node),
+            ("role 4", role_unknown),
             ("an octet after the record", trailing),
             ("PairUntil alone", hx("FD0841 07 FD0845 04 6955B900")),
         ];

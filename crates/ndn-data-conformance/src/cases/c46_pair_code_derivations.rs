@@ -92,13 +92,24 @@ fn run(w: &World) -> CaseFuture<'_> {
         let guest = pairing
             .derive(&CodeInput {
                 role: CodeRole::Guest,
-                ..input
+                ..input.clone()
             })
             .map_err(crate::Failure::new)?;
         ensure!(
             guest.enrolment_token == K.replacen("member-", "guest-", 1),
             "a guest code's K is `{}`",
             guest.enrolment_token
+        );
+        let node = pairing
+            .derive(&CodeInput {
+                role: CodeRole::Node,
+                ..input
+            })
+            .map_err(crate::Failure::new)?;
+        ensure!(
+            node.enrolment_token == K.replacen("member-", "node-", 1),
+            "a node code's K is `{}`",
+            node.enrolment_token
         );
 
         // The checksum is the last 12 bits the words carry.

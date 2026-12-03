@@ -81,6 +81,7 @@ impl PairRecords for NewPairRecords {
         let role = match input.role {
             CodeRole::Member => wire::PairRole::Member,
             CodeRole::Guest => wire::PairRole::Guest,
+            CodeRole::Node => wire::PairRole::Node,
         };
         Ok(CodeDerived {
             text: code.encode().map_err(|e| e.to_string())?,

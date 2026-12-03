@@ -21,13 +21,15 @@ use std::net::SocketAddr;
 
 use ndn_heap::Name;
 
-/// The role a code enrols: a code never offers admin or node.
+/// The role a code enrols: a code never offers admin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeRole {
     /// One of the person's own devices.
     Member,
     /// A friend's device.
     Guest,
+    /// An infrastructure node of the namespace (a relay), approved at the CA as every code is.
+    Node,
 }
 
 /// What a code is made from.

@@ -70,7 +70,7 @@ fn run(w: &World) -> CaseFuture<'_> {
         }
 
         let golden = hint();
-        match pairing.read(&with_field(&golden, 0x0854, b"later")) {
+        match pairing.read(&with_field(&golden, 0x085E, b"later")) {
             PairRead::Record { canonical, .. } => ensure!(
                 canonical == golden,
                 "an unknown even field was kept: [{}]",

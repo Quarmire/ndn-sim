@@ -1866,7 +1866,12 @@ mod tests {
 
             // The entry read by its name, while it is the head of its path.
             match laptop.entry(&space, &first.name).await.unwrap() {
-                EntryRead::Read(i) => assert_eq!(i.bytes, octets("milk")),
+                EntryRead::Read(puts) => {
+                    let [i] = puts.as_slice() else {
+                        panic!("one put read as {} items", puts.len())
+                    };
+                    assert_eq!(i.bytes, octets("milk"));
+                }
                 other => panic!("the entry was read as {other:?}"),
             }
 

@@ -351,6 +351,14 @@ pub trait Spaces: Send + Sync {
         path: &Name,
     ) -> Result<Vec<SpaceEntry>, Failure>;
 
+    /// Forget on this device the pieces of the superseded values the applied writes `entries`
+    /// wrote (heap.md §8.8, §10.3 `forget`): the entries forgotten. A current value is refused.
+    async fn forget(
+        &self,
+        space: &Name,
+        entries: &[SpaceEntry],
+    ) -> Result<Vec<SpaceEntry>, Failure>;
+
     /// What `path` of `space` holds now by this device's applied entries: the head that wins,
     /// with its octets. `None` when nothing was written there, when the last write removed it,
     /// or when the device holds nothing of the path yet.

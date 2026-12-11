@@ -30,9 +30,9 @@ use bytes::Bytes;
 use ndn_app::EngineAppExt;
 use ndn_heap::wire::{self, Body, Entry, Payload, PutBody};
 use ndn_heap::{
-    Adopter, Alert, Config, CutBound, EntryId, GetNotice, GetOptions, Got, Heads, Heap, HeapError,
-    Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOne, PutOptions, Readers,
-    Refusal, Scoping, Select, Share, StateNotices, Timestamp, Transport,
+    Adopter, Alert, Config, CutBound, EntryId, Forget, GetNotice, GetOptions, Got, Heads, Heap,
+    HeapError, Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOne,
+    PutOptions, Readers, Refusal, Scoping, Select, Share, StateNotices, Timestamp, Transport,
 };
 use ndn_invite::{Entropy, HintCandidate, HintKind, IntroPolicy, InviteConfig, Invites, LinkHint};
 use ndn_packet::{Data, NameComponent};
@@ -874,6 +874,20 @@ impl Spaces for NewSpaces {
             .await
             .map_err(failure)?;
         Ok(refs.iter().map(|id| entry_of(space, id)).collect())
+    }
+
+    async fn forget(
+        &self,
+        space: &Name,
+        entries: &[SpaceEntry],
+    ) -> Result<Vec<SpaceEntry>, Failure> {
+        let gone = self
+            .heap(space)
+            .await?
+            .forget(Forget::Entries(entries.iter().map(id_of).collect()))
+            .await
+            .map_err(failure)?;
+        Ok(gone.entries.iter().map(|id| entry_of(space, id)).collect())
     }
 
     async fn get(&self, space: &Name, path: &Name) -> Result<Option<SpaceItem>, Failure> {

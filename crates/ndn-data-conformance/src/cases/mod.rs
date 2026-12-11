@@ -180,6 +180,7 @@ mod o4_sustained_writes;
 mod o5_lossy_sealed_folder;
 mod p1_put_never_waits;
 mod pair_kit;
+mod q10_forgotten_pieces;
 mod q1_equivocation_evidence;
 mod q2_chain_tip;
 mod q3_fold_order;
@@ -300,4 +301,5 @@ pub const CASES: &[Case] = &[
     q4_declared_voids::CASE,
     q5_epoch_repair::CASE,
     q6_grant::CASE,
+    q10_forgotten_pieces::CASE,
 ];

@@ -315,6 +315,13 @@ pub trait Spaces: Send + Sync {
     /// empty `bytes` remove the path. Visible on this device at once. Returns the signed entry.
     async fn put(&self, space: &Name, path: &Name, bytes: Bytes) -> Result<SpaceEntry, Failure>;
 
+    /// Write 2 to 32 distinct `paths` of `space`, each with its octets, as **one** entry (one
+    /// signature, applied and withdrawn whole); each put supersedes what the device had applied
+    /// at its path, and empty octets remove it. Visible on this device at once. Returns the
+    /// signed entry.
+    async fn put_many(&self, space: &Name, puts: Vec<(Name, Bytes)>)
+    -> Result<SpaceEntry, Failure>;
+
     /// What `path` of `space` holds now by this device's applied entries: the head that wins,
     /// with its octets. `None` when nothing was written there, when the last write removed it,
     /// or when the device holds nothing of the path yet.

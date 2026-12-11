@@ -11,7 +11,8 @@
 //!
 //! A space is a name `<O>/32=data/<c>`, a path a name below it. The neutral [`Spaces`] verbs map
 //! one to one: `create` to `Node::create`, `change` to `Heap::change`, `put` to `Heap::put` (the
-//! default durability: durable at once while no peer is known), `get` to `Heap::get`, `watch` to
+//! default durability: durable at once while no peer is known), `put_many` to `Heap::put_many`,
+//! `get` to `Heap::get`, `watch` to
 //! the kept values of `Heap::get` and what the space says of itself (`members()`, `alerts()`, woken by
 //! `state_changed`), `applied` to `Heap::applied`. A device follows a space
 //! from its first verb on it (`Node::open`).
@@ -30,7 +31,7 @@ use ndn_app::EngineAppExt;
 use ndn_heap::wire::{self, Body, Entry, Payload, PutBody};
 use ndn_heap::{
     Adopter, Alert, Config, CutBound, EntryId, GetNotice, GetOptions, Got, Heads, Heap, HeapError,
-    Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOptions, Readers,
+    Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOne, PutOptions, Readers,
     Refusal, Scoping, Select, Share, StateNotices, Timestamp, Transport,
 };
 use ndn_invite::{Entropy, HintCandidate, HintKind, IntroPolicy, InviteConfig, Invites, LinkHint};
@@ -704,7 +705,18 @@ impl NewSpaces {
                     key.name
                 ))),
             },
-            Body::Sealed(_) => {
+            // A Puts entry is read as its first put: the one write an entry read names here.
+            Body::Puts(puts) => match puts.puts.first() {
+                Some(put) => Ok(SpaceItem {
+                    after: put.after.iter().map(|r| key_of(space, r)).collect(),
+                    ..read(put.path.clone(), put.value.clone())
+                }),
+                None => Err(Failure::new(format!(
+                    "{}: a Puts entry with no put",
+                    key.name
+                ))),
+            },
+            Body::Sealed(_) | Body::SealedPuts(_) => {
                 // A sealed entry is opened by the node; the public surface gives its bytes for
                 // a head of its path.
                 let mut held = heap_items(heap, Heads::Winner, StateNotices::NONE)?;
@@ -783,6 +795,28 @@ impl Spaces for NewSpaces {
             .heap(space)
             .await?
             .put(path, bytes, PutOptions { durable: None })
+            .await
+            .map_err(failure)?;
+        Ok(entry_of(space, &id))
+    }
+
+    async fn put_many(
+        &self,
+        space: &Name,
+        puts: Vec<(Name, Bytes)>,
+    ) -> Result<SpaceEntry, Failure> {
+        let puts: Vec<PutOne> = puts
+            .into_iter()
+            .map(|(path, bytes)| PutOne {
+                path,
+                bytes,
+                merged: None,
+            })
+            .collect();
+        let id = self
+            .heap(space)
+            .await?
+            .put_many(&puts)
             .await
             .map_err(failure)?;
         Ok(entry_of(space, &id))

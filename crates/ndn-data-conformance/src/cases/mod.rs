@@ -13,7 +13,8 @@
 //! `n1`, `n2`: people named by their keys, adopting each other by name alone, and members of
 //! one folder reading each other), and round 5's
 //! batching (`d8`: a burst of puts, each stored as one batch, arriving in
-//! order and surviving a restart), round 11's durability under a crash (`d9`…`d16`: a crash
+//! order and surviving a restart; `m1`: a Puts entry of 32 paths applied, superseded per path
+//! and withdrawn as one act), round 11's durability under a crash (`d9`…`d16`: a crash
 //! between a put and its flush never re-signs a seq a peer saw, or returns the entries whole
 //! from a reachable peer, or signs the hole when none is reachable; a restored old image is
 //! detected; a killed process loses nothing; a failing disk refuses puts past the reservation;
@@ -166,6 +167,7 @@ mod k7_bounded_cut;
 mod k8_lapsed_guest;
 mod k9_other_bytes;
 pub mod kit;
+mod m1_puts_one_act;
 mod n1_named_by_key;
 mod n2_members_read_each_other;
 mod o1_cut_recheck;
@@ -287,6 +289,7 @@ pub const CASES: &[Case] = &[
     d14_failed_flush_refuses_puts::CASE,
     d15_durable_put_survives::CASE,
     d16_members_op_waits_for_flush::CASE,
+    m1_puts_one_act::CASE,
     q1_equivocation_evidence::CASE,
     q2_chain_tip::CASE,
     q3_fold_order::CASE,

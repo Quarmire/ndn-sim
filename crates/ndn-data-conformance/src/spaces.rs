@@ -353,10 +353,13 @@ pub trait Spaces: Send + Sync {
 
     /// Forget on this device the pieces of the superseded values the applied writes `entries`
     /// wrote (heap.md §8.8, §10.3 `forget`): the entries forgotten. A current value is refused.
+    /// A value this device wrote, with no holder named, may be the last copy anywhere: it is
+    /// refused unless `allow_last_copy` is passed (heap.md §8.8 rule 6).
     async fn forget(
         &self,
         space: &Name,
         entries: &[SpaceEntry],
+        allow_last_copy: bool,
     ) -> Result<Vec<SpaceEntry>, Failure>;
 
     /// What `path` of `space` holds now by this device's applied entries: the head that wins,

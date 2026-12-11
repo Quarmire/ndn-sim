@@ -4,9 +4,10 @@
 //! inline over it. Bob's and Carol's laptops open the space and Bob reads the superseded value
 //! (`kept_entry`), so its pieces are held on Alice's laptop and on Bob's. Bob forgets them: a read
 //! of it on his laptop is then not whole (retry later), and reading on fetches it again from
-//! Alice's. Then Alice forgets her own copy: her laptop answers a piece Interest for it with a Nack,
-//! and Carol, reading it, gets it from Bob's laptop, which holds it again. A current value is never
-//! forgotten.
+//! Alice's. Then Alice forgets her own copy: without `allow_last_copy` that is refused (no holder
+//! is named, so hers may be the last copy), with it her laptop answers a piece Interest for it
+//! with a Nack, and Carol, reading it, gets it from Bob's laptop, which holds it again. A current
+//! value is never forgotten.
 //!
 //! The guard: forgetting drops pieces, never an entry: the forgotten value reads as unavailable
 //! and never as another value, it comes back whole from any holder, every piece proved against the
@@ -83,14 +84,14 @@ fn run(w: &World) -> CaseFuture<'_> {
         ensure!(read == first(), "bob reads {} octets", read.len());
 
         // A current value is never forgotten.
-        let refused = bob.forget(&space, std::slice::from_ref(&head)).await;
+        let refused = bob.forget(&space, std::slice::from_ref(&head), false).await;
         ensure!(
             refused.is_err(),
             "bob forgot the current value: {refused:?}"
         );
 
         // Bob forgets; his read is not whole until he fetched it again from Alice.
-        let gone = bob.forget(&space, std::slice::from_ref(&old)).await?;
+        let gone = bob.forget(&space, std::slice::from_ref(&old), false).await?;
         ensure!(gone == vec![old.clone()], "bob forgot {gone:?}");
         match bob.kept_entry(&space, &old, &path).await {
             Err(e) if e.retry_later() => {}
@@ -105,8 +106,24 @@ fn run(w: &World) -> CaseFuture<'_> {
             .await?;
         ensure!(again == first(), "bob reads {} octets again", again.len());
 
-        // Alice forgets her own; Carol gets the value from Bob.
-        let gone = alice.forget(&space, std::slice::from_ref(&old)).await?;
+        // Alice's own value, with no holder named, may be its last copy: refused, saying why,
+        // unless she opts in.
+        match alice
+            .forget(&space, std::slice::from_ref(&old), false)
+            .await
+        {
+            Err(e) if e.detail.contains("last copy") && e.detail.contains("allow_last_copy") => {}
+            other => {
+                return Err(Failure::new(format!(
+                    "alice's forget of her own value without allow_last_copy is refused as \
+                     maybe its last copy, not {other:?}"
+                )));
+            }
+        }
+        // With the opt-in Alice forgets her own; Carol gets the value from Bob.
+        let gone = alice
+            .forget(&space, std::slice::from_ref(&old), true)
+            .await?;
         ensure!(gone == vec![old.clone()], "alice forgot {gone:?}");
         let carols = w
             .retry_later(|| carol.kept_entry(&space, &old, &path))

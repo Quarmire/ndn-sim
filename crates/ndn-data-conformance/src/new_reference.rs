@@ -880,11 +880,15 @@ impl Spaces for NewSpaces {
         &self,
         space: &Name,
         entries: &[SpaceEntry],
+        allow_last_copy: bool,
     ) -> Result<Vec<SpaceEntry>, Failure> {
         let gone = self
             .heap(space)
             .await?
-            .forget(Forget::Entries(entries.iter().map(id_of).collect()))
+            .forget(
+                Forget::Entries(entries.iter().map(id_of).collect()),
+                allow_last_copy,
+            )
             .await
             .map_err(failure)?;
         Ok(gone.entries.iter().map(|id| entry_of(space, id)).collect())

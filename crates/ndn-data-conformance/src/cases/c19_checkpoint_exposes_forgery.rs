@@ -331,21 +331,33 @@ fn run(w: &World) -> CaseFuture<'_> {
             );
         }
 
-        // What Alice sends from now on reaches the others and no longer Bob.
+        // What Alice sends from now on no longer reaches Bob while the bar holds. A bar lasts
+        // 60 s (the side table's first bar), so Bob is read within it: Alice sends for QUIET,
+        // the network is given QUIET more to deliver what it holds, and the bar must still hold
+        // when Bob is read. The others' reach is read after, with no bound: asking again for a
+        // stream a lossy network ended can take as long as the bar (each ask, HELLO and restart
+        // under loss), and a frame over the face once its bar lapsed is no longer one it drops.
+        let barred = || w.net().side_barred(Fwd::Device(BOB)) == vec![link];
         let dropped = w.net().side_counts(Fwd::Device(BOB)).quarantined;
         let routed = w.net().side_sink_faces(Fwd::Hub, channel).len() == 3;
-        emit_until_seen(
-            w,
-            &sender,
-            &pointer(),
-            "later",
-            &mut [&mut carol, &mut dave],
-        )
-        .await?;
-        // What the network still holds of what was sent has come by now (QUIET); the frames
-        // that came over the barred face are counted by then.
+        let sending = tokio::time::Instant::now();
+        let mut round = 0u64;
+        while sending.elapsed() < QUIET {
+            sender
+                .emit(&space(), &pointer(), Bytes::from(format!("later#{round}")))
+                .await?;
+            round += 1;
+            w.sleep(EMIT_EVERY).await;
+        }
         w.sleep(QUIET).await;
         bob.pump();
+        ensure!(
+            barred(),
+            "the bar on face {link} lapsed {:?} after it was read, before Bob was read: Bob's \
+             forwarder bars {:?}",
+            sending.elapsed(),
+            w.net().side_barred(Fwd::Device(BOB))
+        );
         ensure!(
             !bob.messages()
                 .iter()
@@ -362,6 +374,15 @@ fn run(w: &World) -> CaseFuture<'_> {
                 || w.net().side_sink_faces(Fwd::Hub, channel).len() < 3,
             "Bob's forwarder dropped no frame for coming over the barred face"
         );
+        // Carol and Dave, on their own links, go on receiving what Alice sends.
+        emit_until_seen(
+            w,
+            &sender,
+            &pointer(),
+            "later",
+            &mut [&mut carol, &mut dave],
+        )
+        .await?;
         bob.alive("Bob")?;
         Ok::<(), Failure>(())
     })

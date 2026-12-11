@@ -322,6 +322,35 @@ pub trait Spaces: Send + Sync {
     async fn put_many(&self, space: &Name, puts: Vec<(Name, Bytes)>)
     -> Result<SpaceEntry, Failure>;
 
+    /// Write `bytes` at `path` of `space` in pieces (heap.md §3.5, the writer's choice of the
+    /// band): a value of 1,025 to 6,144 octets that [`Spaces::put`] would carry in the entry.
+    /// Otherwise as [`Spaces::put`].
+    async fn put_in_pieces(
+        &self,
+        space: &Name,
+        path: &Name,
+        bytes: Bytes,
+    ) -> Result<SpaceEntry, Failure>;
+
+    /// The octets the applied write `entry` wrote at `path`, whether or not it is still a head
+    /// of the path (history, heap.md §10.3 `kept_entry`); empty for a removal. `"RetryLater"`
+    /// while a value in pieces is not whole on this device: asking again keeps it fetched.
+    async fn kept_entry(
+        &self,
+        space: &Name,
+        entry: &SpaceEntry,
+        path: &Name,
+    ) -> Result<Bytes, Failure>;
+
+    /// The entries the applied write `entry` superseded at `path` when it was signed: one step
+    /// back in the path's history (heap.md §10.3 `earlier`).
+    async fn earlier(
+        &self,
+        space: &Name,
+        entry: &SpaceEntry,
+        path: &Name,
+    ) -> Result<Vec<SpaceEntry>, Failure>;
+
     /// What `path` of `space` holds now by this device's applied entries: the head that wins,
     /// with its octets. `None` when nothing was written there, when the last write removed it,
     /// or when the device holds nothing of the path yet.

@@ -583,6 +583,15 @@ fn entry_of(space: &Name, id: &EntryId) -> SpaceEntry {
     }
 }
 
+/// The heap's id of the entry a case names.
+fn id_of(entry: &SpaceEntry) -> EntryId {
+    EntryId {
+        device: entry.writer.clone(),
+        seq: entry.seq,
+        digest: entry.signed,
+    }
+}
+
 impl NewSpaces {
     fn node(&self) -> Result<Arc<Node>, Failure> {
         self.run
@@ -697,14 +706,10 @@ impl NewSpaces {
                 path,
                 payload: Payload::Inline(bytes),
             }) => Ok(read(path.clone(), bytes.clone())),
-            Body::Put(PutBody { path, .. }) => match heap.kept(path).await.map_err(failure)? {
-                Some(head) if head.id == *id => Ok(read(path.clone(), head.bytes)),
-                _ => Err(Failure::new(format!(
-                    "{}: its value is in pieces and it is no longer the head at {path}, whose \
-                     bytes the public surface gives only for a head",
-                    key.name
-                ))),
-            },
+            Body::Put(PutBody { path, .. }) => {
+                let kept = heap.kept_entry(id, path).await.map_err(failure)?;
+                Ok(read(path.clone(), kept.bytes))
+            }
             // A Puts entry is read as its first put: the one write an entry read names here.
             Body::Puts(puts) => match puts.puts.first() {
                 Some(put) => Ok(SpaceItem {
@@ -794,7 +799,7 @@ impl Spaces for NewSpaces {
         let id = self
             .heap(space)
             .await?
-            .put(path, bytes, PutOptions { durable: None })
+            .put(path, bytes, PutOptions::default())
             .await
             .map_err(failure)?;
         Ok(entry_of(space, &id))
@@ -822,6 +827,55 @@ impl Spaces for NewSpaces {
         Ok(entry_of(space, &id))
     }
 
+    async fn put_in_pieces(
+        &self,
+        space: &Name,
+        path: &Name,
+        bytes: Bytes,
+    ) -> Result<SpaceEntry, Failure> {
+        let pieces = PutOptions {
+            pieces: true,
+            ..PutOptions::default()
+        };
+        let id = self
+            .heap(space)
+            .await?
+            .put(path, bytes, pieces)
+            .await
+            .map_err(failure)?;
+        Ok(entry_of(space, &id))
+    }
+
+    async fn kept_entry(
+        &self,
+        space: &Name,
+        entry: &SpaceEntry,
+        path: &Name,
+    ) -> Result<Bytes, Failure> {
+        let item = self
+            .heap(space)
+            .await?
+            .kept_entry(&id_of(entry), path)
+            .await
+            .map_err(failure)?;
+        Ok(item.bytes)
+    }
+
+    async fn earlier(
+        &self,
+        space: &Name,
+        entry: &SpaceEntry,
+        path: &Name,
+    ) -> Result<Vec<SpaceEntry>, Failure> {
+        let refs = self
+            .heap(space)
+            .await?
+            .earlier(&id_of(entry), path)
+            .await
+            .map_err(failure)?;
+        Ok(refs.iter().map(|id| entry_of(space, id)).collect())
+    }
+
     async fn get(&self, space: &Name, path: &Name) -> Result<Option<SpaceItem>, Failure> {
         let got = self.heap(space).await?.kept(path).await;
         match got {
@@ -846,11 +900,7 @@ impl Spaces for NewSpaces {
     }
 
     async fn applied(&self, space: &Name, entry: &SpaceEntry) -> Result<bool, Failure> {
-        Ok(self.heap(space).await?.applied(&EntryId {
-            device: entry.writer.clone(),
-            seq: entry.seq,
-            digest: entry.signed,
-        }))
+        Ok(self.heap(space).await?.applied(&id_of(entry)))
     }
 
     async fn epoch(&self, space: &Name) -> Result<Option<SpaceEpoch>, Failure> {
@@ -1637,6 +1687,7 @@ impl Provider for NewReference {
         let pad: Name = "/pad".parse().expect("a valid name");
         let unwaiting = PutOptions {
             durable: Some(false),
+            pieces: false,
         };
         while next < seq {
             let id = heap

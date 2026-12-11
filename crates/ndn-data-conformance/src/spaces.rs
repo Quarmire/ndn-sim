@@ -194,8 +194,9 @@ pub enum RefusalKind {
 /// What reading a log entry by its full name answered ([`Spaces::entry`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryRead {
-    /// The entry, applied or held: what it wrote.
-    Read(SpaceItem),
+    /// The entry, applied or held: what it wrote, one item per path in path order (one for a
+    /// Put, every put of a Puts entry), each with what it superseded at its path.
+    Read(Vec<SpaceItem>),
     /// The device holds or fetched the entry and refuses it.
     Refused {
         /// Why, by kind.

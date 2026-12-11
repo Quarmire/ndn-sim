@@ -28,7 +28,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bytes::Bytes;
 use ndn_app::EngineAppExt;
-use ndn_heap::wire::{self, Body, Entry, Payload, PutBody};
+use ndn_heap::wire::{self, Body, Entry};
 use ndn_heap::{
     Adopter, Alert, Config, CutBound, EntryId, Forget, GetNotice, GetOptions, Got, Heads, Heap,
     HeapError, Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOne,
@@ -682,70 +682,65 @@ impl NewSpaces {
         Ok(refusal_of(&alerts, id))
     }
 
-    /// What the applied entry `id` of `space`, whose packet is `entry`, wrote.
+    /// What the applied entry `id` of `space`, whose packet is `entry`, wrote: one item per path,
+    /// in path order, each read with `kept_entry` and its supersedes with `earlier`, so a value
+    /// in pieces, a superseded one and a sealed one are read alike. A sealed entry names its
+    /// paths inside the ciphertext: each path the device holds a head at is asked, and those the
+    /// entry writes nothing at answer `BadRequest`.
     async fn read(
         &self,
         heap: &Heap,
         space: &Name,
         id: &EntryId,
         entry: &Entry,
-    ) -> Result<SpaceItem, Failure> {
+    ) -> Result<Vec<SpaceItem>, Failure> {
         let key = key_of(space, id);
-        let read = |path: Name, bytes: Bytes| SpaceItem {
-            path,
-            bytes,
-            by: self.person_of(&id.device),
-            after: entry.after.iter().map(|r| key_of(space, r)).collect(),
-            name: key.name.clone(),
-            writer: id.device.clone(),
-            seq: id.seq,
-            signed: id.digest,
-        };
-        match &entry.body {
-            Body::Put(PutBody {
-                path,
-                payload: Payload::Inline(bytes),
-            }) => Ok(read(path.clone(), bytes.clone())),
-            Body::Put(PutBody { path, .. }) => {
-                let kept = heap.kept_entry(id, path).await.map_err(failure)?;
-                Ok(read(path.clone(), kept.bytes))
-            }
-            // A Puts entry is read as its first put: the one write an entry read names here.
-            Body::Puts(puts) => match puts.puts.first() {
-                Some(put) => Ok(SpaceItem {
-                    after: put.after.iter().map(|r| key_of(space, r)).collect(),
-                    ..read(put.path.clone(), put.value.clone())
-                }),
-                None => Err(Failure::new(format!(
-                    "{}: a Puts entry with no put",
-                    key.name
-                ))),
-            },
+        let (mut paths, sealed) = match &entry.body {
+            Body::Put(put) => (vec![put.path.clone()], false),
+            Body::Puts(puts) => (puts.puts.iter().map(|p| p.path.clone()).collect(), false),
             Body::Sealed(_) | Body::SealedPuts(_) => {
-                // A sealed entry is opened by the node; the public surface gives its bytes for
-                // a head of its path.
-                let mut held = heap_items(heap, Heads::Winner, StateNotices::NONE)?;
+                let mut held = heap_items(heap, Heads::All, StateNotices::NONE)?;
                 held.caught_up().await;
                 let mut listed = Vec::new();
                 held.next_batch(&mut listed);
-                for got in listed {
-                    if let Kind::Kept(kept) = &got.kind
-                        && kept.id == *id
-                    {
-                        return Ok(read(got.path, got.bytes));
-                    }
-                }
-                Err(Failure::new(format!(
-                    "{}: it is sealed and no longer a head of its path; the public surface \
-                     opens a sealed entry only as a head",
-                    key.name
-                )))
+                let paths = listed.into_iter().map(|got| got.path).collect();
+                (paths, true)
             }
-            Body::Members(_) | Body::Epoch(_) => Err(Failure::new(format!(
-                "{} is no write: it is a members or an epoch entry",
-                key.name
-            ))),
+            Body::Members(_) | Body::Epoch(_) => {
+                return Err(Failure::new(format!(
+                    "{} is no write: it is a members or an epoch entry",
+                    key.name
+                )));
+            }
+        };
+        paths.sort();
+        paths.dedup();
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let kept = match heap.kept_entry(id, &path).await {
+                Ok(kept) => kept,
+                Err(HeapError::BadRequest { .. }) if sealed => continue,
+                Err(e) => return Err(failure(e)),
+            };
+            let after = heap.earlier(id, &path).await.map_err(failure)?;
+            items.push(SpaceItem {
+                path,
+                bytes: kept.bytes,
+                by: self.person_of(&id.device),
+                after: after.iter().map(|r| key_of(space, r)).collect(),
+                name: key.name.clone(),
+                writer: id.device.clone(),
+                seq: id.seq,
+                signed: id.digest,
+            });
         }
+        if items.is_empty() {
+            return Err(Failure::new(format!(
+                "{}: no path this device holds a head at is written by it",
+                key.name
+            )));
+        }
+        Ok(items)
     }
 }
 

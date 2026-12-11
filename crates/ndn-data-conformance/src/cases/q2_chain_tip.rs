@@ -25,7 +25,7 @@ use super::kit::{
     LIMIT, LOOK, RELAYED, SETTLE, alerted, drain, drain_until, has, known, members_now, n, octets,
     op_is, people, public, stolen, value_now,
 };
-use crate::case::{Case, CaseFuture};
+use crate::case::{Case, CaseFuture, Failure};
 use crate::ensure;
 use crate::feature::Feature;
 use crate::spaces::{AlertKind, EntryRead, RefusalKind, SpaceChange, SpaceEvent};
@@ -187,9 +187,16 @@ fn run(w: &World) -> CaseFuture<'_> {
             RELAYED,
             || async {
                 match carol.entry(&trip, &two.name).await? {
-                    EntryRead::Read(item) => {
+                    EntryRead::Read(puts) => {
+                        let [item] = puts.as_slice() else {
+                            return Err(Failure::new(format!(
+                                "{} is one put, but Carol read {} items",
+                                two.name,
+                                puts.len()
+                            )));
+                        };
                         ensure!(
-                            op_is(&item, "bob: two"),
+                            op_is(item, "bob: two"),
                             "Carol reads {:?} at {}, a name the removal cut kept: the copy's \
                              other bytes, not Bob's",
                             String::from_utf8_lossy(&item.bytes),

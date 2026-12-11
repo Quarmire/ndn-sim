@@ -3,14 +3,18 @@
 //! Alice's laptop and Bob's laptop each write a burst of 32 paths offline, each burst one
 //! `put_many` entry over the same paths. Once both are online, every device (Alice's phone too)
 //! reads at each path the put of the higher-ranked burst: one entry is the head of all 32 paths,
-//! and every device agrees. A later single put supersedes one path of that burst and leaves the
-//! other 31 as they were. Then Bob writes a second burst while Alice's laptop is offline, and her
-//! phone applies it; the laptop, which never saw it, removes Bob. When the removal reaches the
-//! phone, the burst lies past the removal's cut and is withdrawn: every one of its 32 puts goes
-//! together, and the first burst, inside the cut, stays.
+//! and every device agrees. Each burst reads back by its name as all 32 of its puts, the one no
+//! longer a head of any path too (sealed history). A later single put supersedes one path of that
+//! burst and leaves the other 31 as they were. Then Bob writes a second burst over the same 32
+//! paths while Alice's laptop is offline, superseding the later put at one path and the first
+//! bursts at the others, and her phone applies it; the laptop, which never saw it, removes Bob.
+//! When the removal reaches the phone, the burst lies past the removal's cut and is withdrawn:
+//! every one of its 32 puts goes together, each path's heads from before it come back (the later
+//! put at one, the higher-ranked first burst at the others), and the first bursts, inside the
+//! cut, stay.
 //!
-//! The guard: a Puts entry is applied, superseded per path, and withdrawn as one entry, never in
-//! part.
+//! The guard: a Puts entry is applied, read, superseded per path, and withdrawn as one entry,
+//! never in part, and its withdrawal restores what it superseded at each path.
 
 use std::time::Duration;
 
@@ -21,7 +25,7 @@ use super::kit::{LIMIT, has, holds_key, item, n, octets, people, private, winnin
 use crate::case::{Case, CaseFuture, Failure};
 use crate::ensure;
 use crate::feature::Feature;
-use crate::spaces::{SpaceChange, SpaceEntry};
+use crate::spaces::{EntryRead, SpaceChange, SpaceEntry, SpaceItem};
 use crate::world::{Dev, Plan, World};
 
 pub(super) const CASE: Case = Case {
@@ -31,9 +35,10 @@ pub(super) const CASE: Case = Case {
     needs: &[Feature::Log, Feature::Merge, Feature::RemovalCut],
     model: &[],
     guards: "Two devices each write a burst of 32 paths offline as one put_many entry, and \
-             every device converges on the same value at each path; a later single put \
-             supersedes one path of a burst and leaves the others; withdrawing a burst's writer \
-             ends every put of the entry together.",
+             every device converges on the same value at each path and reads every put of each \
+             burst by its name; a later single put supersedes one path of a burst and leaves the \
+             others; withdrawing a burst's writer ends every put of the entry together and \
+             restores at each path the heads it superseded.",
     budget: Duration::from_secs(1800),
     plan,
     run,
@@ -82,16 +87,42 @@ async fn reads_all(
     Ok(true)
 }
 
-/// How many paths of `dir` hold any value at `d`.
-async fn held(w: &World, d: Dev, space: &Name, dir: &str) -> Result<usize, Failure> {
-    let spaces = w.spaces(d);
-    let mut count = 0;
-    for i in 0..BURST {
-        if item(&*spaces, space, &path(dir, i)).await?.is_some() {
-            count += 1;
-        }
+/// What `d` reads of the Puts entry `entry` by its name: every put, path `i` of `dir` saying
+/// `who` and `i`, in order.
+async fn puts_of(
+    w: &World,
+    d: Dev,
+    space: &Name,
+    entry: &SpaceEntry,
+    dir: &str,
+    who: &str,
+) -> Result<Vec<SpaceItem>, Failure> {
+    let read = w.spaces(d).entry(space, &entry.name).await?;
+    let EntryRead::Read(puts) = read else {
+        return Err(Failure::new(format!(
+            "reading the burst {} by its name answered {read:?}",
+            entry.name
+        )));
+    };
+    ensure!(
+        puts.len() == BURST,
+        "reading the burst {} by its name gave {} of its {BURST} puts",
+        entry.name,
+        puts.len()
+    );
+    for (i, put) in puts.iter().enumerate() {
+        ensure!(
+            put.key() == entry.key()
+                && put.path == path(dir, i)
+                && put.bytes == octets(&format!("{who} {i:02}")),
+            "put {i} of the burst {} reads {:?} at {}, not its own put at {}",
+            entry.name,
+            String::from_utf8_lossy(&put.bytes),
+            put.path,
+            path(dir, i)
+        );
     }
-    Ok(count)
+    Ok(puts)
 }
 
 fn run(w: &World) -> CaseFuture<'_> {
@@ -144,6 +175,12 @@ fn run(w: &World) -> CaseFuture<'_> {
             reads_all(w, PHONE, &space, "p", top).await?,
             "one burst is the head of all 32 paths"
         );
+        // Both bursts read back whole by name: the one heading every path, and the other, which
+        // heads none (sealed history).
+        for d in [LAPTOP, PHONE, BOB] {
+            puts_of(w, d, &space, &mine, "p", "alice").await?;
+            puts_of(w, d, &space, &his, "p", "bob").await?;
+        }
 
         // A later single put supersedes one path of the burst and leaves the 31 others.
         let one = w
@@ -170,15 +207,28 @@ fn run(w: &World) -> CaseFuture<'_> {
             }
         }
 
-        // Bob's second burst, which Alice's laptop never sees, and his removal by that laptop.
+        // Bob's second burst over the same paths, which Alice's laptop never sees, and his
+        // removal by that laptop.
         w.net().offline(LAPTOP);
         let late = w
-            .retry_later(|| bob.put_many(&space, burst("q", "bob")))
+            .retry_later(|| bob.put_many(&space, burst("p", "bob late")))
             .await?;
         w.until("the phone applies Bob's second burst", LIMIT, || async {
-            reads_all(w, PHONE, &space, "q", &late).await
+            reads_all(w, PHONE, &space, "p", &late).await
         })
         .await?;
+        // Each put of it superseded what its path held: the later put at /p/00, the first
+        // bursts at the others.
+        let puts = puts_of(w, PHONE, &space, &late, "p", "bob late").await?;
+        for (i, put) in puts.iter().enumerate() {
+            let over = if i == 0 { &one } else { top };
+            ensure!(
+                put.after.iter().any(|a| a.covers(&over.key())),
+                "put {i} of Bob's second burst does not supersede {} at its path: it lists {:?}",
+                over.name,
+                put.after
+            );
+        }
         w.gesture();
         laptop
             .change(
@@ -194,21 +244,25 @@ fn run(w: &World) -> CaseFuture<'_> {
             Ok(!has(&*phone, &space, &late).await?)
         })
         .await?;
-        let left = held(w, PHONE, &space, "q").await?;
-        ensure!(
-            left == 0,
-            "the withdrawn burst still holds {left} of its 32 paths at the phone"
-        );
         ensure!(
             has(&*phone, &space, &his).await?,
             "Bob's first burst, inside the removal's cut, left the phone"
+        );
+        // Every path's heads from before the withdrawn burst come back.
+        let got = item(&*phone, &space, &path("p", 0)).await?;
+        ensure!(
+            got.as_ref().is_some_and(|got| got.key() == one.key()),
+            "/p/00 does not read the later put again once the burst over it was withdrawn: \
+             {got:?}"
         );
         for i in 1..BURST {
             let got = item(&*phone, &space, &path("p", i)).await?;
             ensure!(
                 got.as_ref().is_some_and(|got| got.key() == top.key()),
-                "/p/{i:02} changed when the second burst was withdrawn: {got:?}"
+                "/p/{i:02} does not read the first burst again once the burst over it was \
+                 withdrawn: {got:?}"
             );
+            winning(&*phone, &space, &path("p", i), &[&mine, &his]).await?;
         }
         w.measure("puts in one entry", BURST as u64, "puts");
         Ok(())

@@ -91,7 +91,9 @@ fn run(w: &World) -> CaseFuture<'_> {
         );
 
         // Bob forgets; his read is not whole until he fetched it again from Alice.
-        let gone = bob.forget(&space, std::slice::from_ref(&old), false).await?;
+        let gone = bob
+            .forget(&space, std::slice::from_ref(&old), false)
+            .await?;
         ensure!(gone == vec![old.clone()], "bob forgot {gone:?}");
         match bob.kept_entry(&space, &old, &path).await {
             Err(e) if e.retry_later() => {}

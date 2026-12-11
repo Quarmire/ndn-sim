@@ -151,14 +151,15 @@ fn run(w: &World) -> CaseFuture<'_> {
                 kind: RefusalKind::OutsideCut,
                 ..
             } => {}
-            EntryRead::Read(read) if op_is(&read, OTHER) => {
+            EntryRead::Read(puts) if puts.iter().any(|read| op_is(read, OTHER)) => {
                 return Err(Failure::new(format!(
                     "Carol answers the copy's other bytes at {name}, a seq the removal cut kept"
                 )));
             }
             // Alice, back with the record, holds Bob's plan and answers for his phone while it
             // is away (spec §13.5): Carol reads the honest bytes the cut kept, never the copy's.
-            EntryRead::Read(read) if read.key() == kept.key() && op_is(&read, HONEST) => {}
+            EntryRead::Read(puts) if matches!(puts.as_slice(), [read] if read.key() == kept.key() && op_is(read, HONEST)) =>
+                {}
             // Carol holds nothing at the name yet: she never shows the copy's bytes, and reads
             // the honest plan below once a device holding it answers.
             EntryRead::NotHeld => {}

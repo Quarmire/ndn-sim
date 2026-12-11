@@ -108,10 +108,17 @@ fn run(w: &World) -> CaseFuture<'_> {
             );
             for entry in [&plane, &taxi] {
                 let read = device.entry(&space, &entry.name).await?;
-                let EntryRead::Read(written) = read else {
+                let EntryRead::Read(puts) = &read else {
                     return Err(Failure::new(format!(
                         "reading {} by its name answered {read:?}",
                         entry.name
+                    )));
+                };
+                let [written] = puts.as_slice() else {
+                    return Err(Failure::new(format!(
+                        "{} is one put, but reading it answered {} items",
+                        entry.name,
+                        puts.len()
                     )));
                 };
                 ensure!(

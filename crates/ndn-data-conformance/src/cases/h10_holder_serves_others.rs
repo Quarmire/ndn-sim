@@ -114,13 +114,22 @@ fn run(w: &World) -> CaseFuture<'_> {
         );
         // What Bob holds is the phone's own entry, by its name, signed by the phone's key.
         match bob.entry(&space, &newer.name).await? {
-            EntryRead::Read(held) => ensure!(
-                held.key() == newer.key()
-                    && held.writer == phone_name
-                    && held.bytes == "final text".as_bytes(),
-                "Bob answered the name of the phone's rewrite with {:?}, not the phone's entry",
-                held.key()
-            ),
+            EntryRead::Read(puts) => {
+                let [held] = puts.as_slice() else {
+                    return Err(Failure::new(format!(
+                        "the phone's rewrite is one put, but Bob read {} items",
+                        puts.len()
+                    )));
+                };
+                ensure!(
+                    held.key() == newer.key()
+                        && held.writer == phone_name
+                        && held.bytes == "final text".as_bytes(),
+                    "Bob answered the name of the phone's rewrite with {:?}, not the phone's \
+                     entry",
+                    held.key()
+                )
+            }
             other => {
                 return Err(Failure::new(format!(
                     "Bob answered the name of the phone's rewrite with {other:?}, not the entry"

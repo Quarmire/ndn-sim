@@ -1000,6 +1000,7 @@ fn item_of(got: &Got, kept: &Kept) -> Item {
         writer: got.author.writer.clone(),
         id: kept.id.clone(),
         as_of: kept.as_of,
+        heads: kept.heads,
     }
 }
 

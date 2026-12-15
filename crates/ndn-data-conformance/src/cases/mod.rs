@@ -69,6 +69,15 @@
 //! CA (`c50`), after a pairing `ca/issued-list` names each key's one state with its signed instant
 //! and no `revoked` boolean (`c51`), and no `ca/invite-list` entry carries a token (`c52`). The
 //! joiner's dials and enrolment are `ndn-namespace`'s own tests.
+//! The object cases (`ob1`…`ob10`, `fng1`, `fng2`, `fng4`, over `ndn-object`'s
+//! [`Objects`](crate::objects::Objects), SHAPES-DATA-CORE §13.2; heap's open items hold `o1`…`o5`): any
+//! Data by its exact name (`ob1`), other bytes at a version Name kept as evidence (`ob2`), a
+//! version refused for a digest or a keyword that does not match (`ob3`, `ob3b`), offline puts
+//! (`ob4`), a kill keeping what put returned (`ob5`), a restored image learning it was rolled
+//! back (`ob6`), a stranger serving pieces (`ob7`), a lazy fetch (`ob8`), a batch all or none
+//! (`ob9`), a forgotten version served by others only (`ob10`), and file-ng's backend contract
+//! on its own names: versions by full name (`fng1`), chunks by digest against a tampering holder
+//! (`fng2`), forgetting and fetching again (`fng4`).
 //! Each file states the story, the devices, and the invariant it asserts.
 //!
 //! Six cases of the earlier two-implementation suite (`p2`, `r2`, `r3`, `r6`, `f3`, `f4`) drove
@@ -129,6 +138,9 @@ mod d8_batched_burst;
 mod d9_crash_between_put_and_flush;
 mod durability;
 mod f1_folder_members;
+mod fng1_versions_by_full_name;
+mod fng2_chunks_by_digest;
+mod fng4_forget_and_fetch_again;
 mod frame_tap;
 mod h10_holder_serves_others;
 mod h1_large_photo;
@@ -178,6 +190,18 @@ mod o2_readmit;
 mod o3_many_writers;
 mod o4_sustained_writes;
 mod o5_lossy_sealed_folder;
+mod ob10_forgotten_not_served;
+mod ob1_any_data_by_name;
+mod ob2_equivocation_evidence;
+mod ob3_bad_digest_refused;
+mod ob3b_bad_kind_refused;
+mod ob4_offline_puts;
+mod ob5_kill_nine;
+mod ob6_restored_image_rolled_back;
+mod ob7_stranger_serves_pieces;
+mod ob8_lazy_pieces;
+mod ob9_batch_all_or_none;
+mod ob_kit;
 mod p1_put_never_waits;
 mod pair_kit;
 mod q10_forgotten_pieces;
@@ -302,4 +326,18 @@ pub const CASES: &[Case] = &[
     q5_epoch_repair::CASE,
     q6_grant::CASE,
     q10_forgotten_pieces::CASE,
+    ob1_any_data_by_name::CASE,
+    ob2_equivocation_evidence::CASE,
+    ob3_bad_digest_refused::CASE,
+    ob3b_bad_kind_refused::CASE,
+    ob4_offline_puts::CASE,
+    ob5_kill_nine::CASE,
+    ob6_restored_image_rolled_back::CASE,
+    ob7_stranger_serves_pieces::CASE,
+    ob8_lazy_pieces::CASE,
+    ob9_batch_all_or_none::CASE,
+    ob10_forgotten_not_served::CASE,
+    fng1_versions_by_full_name::CASE,
+    fng2_chunks_by_digest::CASE,
+    fng4_forget_and_fetch_again::CASE,
 ];

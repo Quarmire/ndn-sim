@@ -126,7 +126,7 @@ fn run(w: &World) -> CaseFuture<'_> {
         }
 
         let token: [u8; 16] = hx(T).try_into().expect("16 octets");
-        let at = ndn_invite::hint_name(&name("/ann/CA"), &token);
+        let at = ndn_pair_code::hint_name(&name("/ann/CA"), &token);
         let data = pairing
             .sign(&at, &golden, &CA_SEED, &name("/ann/CA/KEY/k1"))
             .await

@@ -43,6 +43,9 @@ tracing     = { workspace = true }
 ndn-strategy = { workspace = true }
 # The introductions the cases run over (`new_reference`, `new_invite`).
 ndn-invite  = { workspace = true }
+# The pairing code, link hint and hint names the cases run over (`new_invite`, `new_pair`,
+# `new_reference`, `c46`, `c47`).
+ndn-pair-code = { workspace = true }
 # A device's sync groups set up as a daemon's libraries set them up (`new_reference`).
 ndn-namespace = { workspace = true }
 ndn-link    = { workspace = true }

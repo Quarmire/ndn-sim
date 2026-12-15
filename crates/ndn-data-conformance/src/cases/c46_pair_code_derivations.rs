@@ -78,7 +78,7 @@ fn run(w: &World) -> CaseFuture<'_> {
             "T is [{}], not [{T}]",
             hex(&d.hint_token)
         );
-        let at = ndn_invite::hint_name(&name("/ann/CA"), &d.hint_token);
+        let at = ndn_pair_code::hint_name(&name("/ann/CA"), &d.hint_token);
         ensure!(
             d.hint_name == at,
             "the record is named {}, not {at}",

@@ -12,7 +12,6 @@ use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face::local::InProcFace;
 use ndn_heap::Name;
 use ndn_identity::NdncertClient;
-use ndn_invite::{Contact, ShortCode};
 use ndn_namespace::PibContextStore;
 use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
 use ndn_namespace::host::ContextStore;
@@ -20,6 +19,7 @@ use ndn_namespace::pair::ca::{PairRequest, PairingPolicy, ResolveFuture, Resolve
 use ndn_namespace::pair::join::{Held, verify};
 use ndn_namespace::pair::{self, wire};
 use ndn_packet::Data;
+use ndn_pair_code::{Contact, ShortCode};
 use ndn_security::{
     AdvertisedRelay, Certificate, Ed25519Signer, FilePib, SecurityManager, SignedTrustContext,
     Signer, anchor_fingerprint, encode_cert_data,

@@ -63,6 +63,7 @@ ndn-repo         = { path = "../ndn-repo/crates/ndn-repo", default-features = fa
 # over (invite.md).
 ndn-heap         = { path = "../ndn-rs/crates/app/ndn-heap" }
 ndn-invite       = { path = "../ndn-rs/crates/app/ndn-invite" }
+ndn-pair-code    = { path = "../ndn-rs/crates/security/ndn-pair-code" }
 # ndn-data-conformance: the object store and versions its `ob*`/`fng*` cases run on (object.md),
 # the signer they sign through and the refusals they answer (refounding stage 2).
 ndn-object       = { path = "../ndn-rs/crates/app/ndn-object" }

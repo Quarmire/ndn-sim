@@ -22,9 +22,11 @@ use ndn_cert::AnchorLink;
 use ndn_heap::Name;
 use ndn_heap::{HeapError, NextStep, Timestamp};
 use ndn_invite::{
-    Adopting, Adoption, Anchor, Code, Contact, Departure, Dialing, FirstDialing, Grant, Host,
-    IntroRefusal, InviteError, Joined, JoinedFolder, LinkHint, Offer, Role, ShortCode, ShortError,
-    hint_name, hint_token, introduction_prefixes, parse_offer_name,
+    Adopting, Adoption, Anchor, Code, Departure, Dialing, FirstDialing, Grant, Host, IntroRefusal,
+    InviteError, Joined, JoinedFolder, Offer, Role, parse_offer_name,
+};
+use ndn_pair_code::{
+    Contact, LinkHint, ShortCode, ShortError, hint_name, hint_token, introduction_prefixes,
 };
 use ndn_security::{Validator, anchor_fingerprint};
 use ndn_trust_envelope::words::WORD_COUNT as WORDS_FORM_WORDS;

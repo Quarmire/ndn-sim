@@ -34,8 +34,9 @@ use ndn_heap::{
     HeapError, Item, Items, Kept, Kind, Live, Members, MembersChange, Name, Node, PutOne,
     PutOptions, Readers, Refusal, Scoping, Select, Share, StateNotices, Timestamp, Transport,
 };
-use ndn_invite::{Entropy, HintCandidate, HintKind, IntroPolicy, InviteConfig, Invites, LinkHint};
+use ndn_invite::{Entropy, IntroPolicy, InviteConfig, Invites};
 use ndn_packet::{Data, NameComponent};
+use ndn_pair_code::{HintCandidate, HintKind, LinkHint};
 use ndn_security::{ScopedContext, SecurityManager, Signer, Validator, public_key_digest};
 use ndn_sim::{Fabric, NodeId};
 use ndn_sync::DataStore;

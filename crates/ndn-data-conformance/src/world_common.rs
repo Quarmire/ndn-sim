@@ -856,6 +856,7 @@ impl Common {
             &held,
             key,
             std::slice::from_ref(full),
+            &ndn_cert::KeysToEnd::default(),
         )
         .await?
         .with_context(|| format!("{full} is re-admitted already; nothing to sign"))?;
@@ -1153,7 +1154,13 @@ impl Common {
         let (root, held) = self.authority(ns)?;
         let kit: Arc<dyn Signer> = Arc::new(RecoverySeed::generate()?.signer(ns));
         let anchor = ndn_cert::recovery_anchor(Arc::clone(&kit)).await?;
-        let bump = ndn_cert::add_recovery_anchor(root.as_ref(), &held, &anchor).await?;
+        let bump = ndn_cert::add_recovery_anchor(
+            root.as_ref(),
+            &held,
+            &anchor,
+            &ndn_cert::KeysToEnd::default(),
+        )
+        .await?;
         self.publish(ns, [bump.data]);
         self.case
             .lock()

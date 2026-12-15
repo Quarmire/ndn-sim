@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 description = "Conformance cases for the data-layer contract: the data-layer study's use cases as deterministic ndn-sim scenarios over ndn-heap and ndn-invite"
 publish = false
+default-run = "ndn-data-conformance"
 
 [package.metadata.scope]
 classification = "research"

@@ -27,14 +27,14 @@ pub(super) const VERSION_DIGEST: u64 = 162;
 /// The keyword component type.
 const KEYWORD: u64 = 32;
 
-/// file-ng's `VERSION`, `PARENT`, `ACCESS`, `CHUNKS`, `CHUNK`, `SIZE` (DESIGN.md "2. Versions"),
-/// and its `ITEM` and `REF` (DESIGN.md "Items").
-const FNG_VERSION: u64 = 0x0891;
-const FNG_PARENT: u64 = 0x0893;
-const FNG_ACCESS: u64 = 0x0895;
-const FNG_CHUNKS: u64 = 0x089F;
-const FNG_CHUNK: u64 = 0x08A1;
-const FNG_SIZE: u64 = 0x08A3;
+/// file-ng's `VERSION`, `PARENT`, `ACCESS`, `CHUNKS`, `CHUNK`, `SIZE` (DESIGN.md "2. Versions";
+/// draft 0.9 envelope block 0x08C0–0x08FF), and its `ITEM` and `REF` (DESIGN.md "Items").
+const FNG_VERSION: u64 = 0x08C1;
+const FNG_PARENT: u64 = 0x08C3;
+const FNG_ACCESS: u64 = 0x08C5;
+const FNG_CHUNKS: u64 = 0x08CF;
+const FNG_CHUNK: u64 = 0x08D1;
+const FNG_SIZE: u64 = 0x08D3;
 const FNG_ITEM: u64 = 0x0881;
 const FNG_KIND: u64 = 0x0883;
 const FNG_BODY: u64 = 0x0885;
@@ -330,20 +330,25 @@ pub(super) fn object_name(writer: &Name, keyword: &str, root: [u8; 16], readable
     n
 }
 
-/// A file-ng item `/<creator>/<id>`: `creator` and a 12-character id.
+/// A file-ng item `<ns>/shared/fng/<id>`: `creator`'s namespace and a 12-character id.
 pub(super) fn fng_item(creator: &Name, id: &str) -> Name {
-    creator.clone().append(id.as_bytes())
+    creator
+        .clone()
+        .append("shared")
+        .append("fng")
+        .append(id.as_bytes())
 }
 
-/// The name every version of a file-ng item shares: `/<creator>/<id>/32=v`.
+/// The name every version of a file-ng item shares: `<ns>/shared/fng/<id>/32=v`.
 pub(super) fn fng_versions(item: &Name) -> Name {
     item.clone()
         .append_component(NameComponent::keyword(Bytes::from_static(b"v")))
 }
 
-/// The name every chunk of a file-ng item shares: `/<creator>/<id>/32=c`.
+/// The name every chunk under a file-ng item's prefix shares: `<ns>/shared/fng/32=c`.
 pub(super) fn fng_chunks(item: &Name) -> Name {
-    item.clone()
+    let parts = item.components();
+    Name::from_components(parts[..parts.len() - 1].iter().cloned())
         .append_component(NameComponent::keyword(Bytes::from_static(b"c")))
 }
 

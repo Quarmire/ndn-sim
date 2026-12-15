@@ -1,7 +1,7 @@
 //! file-ng, fng2 — clause 2: large values as chunks, each checked by its digest.
 //!
 //! file-ng's backend MUST "hold large values as chunks each checked by digest": a chunk is a
-//! DigestSha256 Data at `/<creator>/<id>/32=c`, listed by its implicit digest in the version's
+//! DigestSha256 Data at `<ns>/shared/fng/32=c`, listed by its implicit digest in the version's
 //! `CHUNKS`. Alice's phone makes three such chunks and the version listing them, and puts an
 //! `ndn-object` version whose 20,000-octet value is in pieces. Carol's phone, an honest holder,
 //! takes every chunk and the value. Mallory's phone holds each chunk and each piece with its last

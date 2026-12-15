@@ -1,9 +1,9 @@
 //! file-ng, fng1 — clause 1 of file-ng's backend contract on file-ng's own names.
 //!
 //! file-ng (DESIGN.md "2. Versions", "4. Backends") names every version of an item
-//! `/<creator>/<id>/32=v` and tells them apart by their implicit digest; a backend MUST "store
+//! `<ns>/shared/fng/<id>/32=v` and tells them apart by their implicit digest; a backend MUST "store
 //! and return a version by its exact name, byte for byte, never altering it". Alice's phone
-//! makes two versions of one note as file-ng shapes them — `VERSION` (0x0891) holding an
+//! makes two versions of one note as file-ng shapes them — `VERSION` (0x08C1) holding an
 //! `ACCESS` and an `ITEM`, the second naming the first as its `PARENT` — signed with her key, and
 //! stores both. Each is returned by its full name, octet for octet, from her store; Bob's phone
 //! asks the network for each by its full name, gets the same octets, and stores both beside each
@@ -28,7 +28,7 @@ pub(super) const CASE: Case = Case {
     slice: 9,
     needs: &[Feature::Objects],
     model: &[],
-    guards: "Two file-ng VERSION packets at one /<creator>/<id>/32=v are both stored and \
+    guards: "Two file-ng VERSION packets at one <ns>/shared/fng/<id>/32=v are both stored and \
              returned by full name byte for byte, from the store and over the network.",
     budget: Duration::from_secs(600),
     plan,

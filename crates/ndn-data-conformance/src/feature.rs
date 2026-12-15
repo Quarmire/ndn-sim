@@ -88,6 +88,10 @@ pub enum Feature {
     /// code's derivations from fixed inputs, the CA's records as golden octets, without a network
     /// (`Provider::pair_records`). Slice 9, as `AttachRecords`.
     PairRecords,
+    /// `ndn-object` (refounding stage 2, SHAPES-DATA-CORE §13.2): any Data kept by its full name,
+    /// signed `OBJECT` versions put, admitted, fetched by exact name and valued piece by piece,
+    /// forgotten locally, surviving a kill (`Provider::objects`). Slice 9, as `Crash`.
+    Objects,
 }
 
 impl Feature {
@@ -111,7 +115,11 @@ impl Feature {
             | Feature::Introduction
             | Feature::SelfCertifying => 6,
             Feature::Channels => 8,
-            Feature::Crash | Feature::Chain | Feature::AttachRecords | Feature::PairRecords => 9,
+            Feature::Crash
+            | Feature::Chain
+            | Feature::AttachRecords
+            | Feature::PairRecords
+            | Feature::Objects => 9,
         }
     }
 
@@ -143,6 +151,7 @@ impl Feature {
             Feature::Chain => "chain tip",
             Feature::AttachRecords => "attach records",
             Feature::PairRecords => "pairing records",
+            Feature::Objects => "objects",
         }
     }
 }

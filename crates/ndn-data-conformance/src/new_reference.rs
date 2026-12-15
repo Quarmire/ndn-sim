@@ -137,6 +137,8 @@ struct Own {
     /// Where each device's host listens and the key its link proves there, by address: a dial
     /// answers for a device that listens at the address it dials, and for no other.
     listening: Listening,
+    /// Each device's objects (`ndn-object`), started at the first ask ([`Provider::objects`]).
+    objects: BTreeMap<NodeId, Arc<crate::new_objects::NewObjects>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -1174,6 +1176,7 @@ impl Provider for NewReference {
                 | Feature::Channels
                 | Feature::AttachRecords
                 | Feature::PairRecords
+                | Feature::Objects
         )
     }
 
@@ -1638,6 +1641,28 @@ impl Provider for NewReference {
         device: &DeviceSpec,
     ) -> anyhow::Result<Arc<dyn Channels>> {
         crate::new_channels::NewChannels::attach(self.node_of(device)?)
+    }
+
+    async fn objects(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::objects::Objects>> {
+        let held = self
+            .own
+            .lock()
+            .expect("the provider's lock")
+            .objects
+            .get(&device.node)
+            .cloned();
+        if let Some(objects) = held {
+            return Ok(objects);
+        }
+        let started =
+            crate::new_objects::NewObjects::attach(fabric, device, self.signer(device)?).await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        let objects = own.objects.entry(device.node).or_insert(started);
+        Ok(Arc::clone(objects) as Arc<dyn crate::objects::Objects>)
     }
 
     fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {

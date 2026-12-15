@@ -583,6 +583,18 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("this provider has no channels on {}", device.name())
     }
 
+    /// `device`'s objects: `ndn-object`'s store and versions on its node, signing with the
+    /// device's own key and serving the device's name. Started once; asked again it answers the
+    /// same handle. A provider without them ([`Feature::Objects`]) says so.
+    async fn objects(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::objects::Objects>> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no objects on {}", device.name())
+    }
+
     /// The codec of the records that cross an attach link (`ndn-rs` docs/specs/heap.md §16): it
     /// needs no device and no node, since a record is octets. A provider without it
     /// ([`Feature::AttachRecords`]) says so.

@@ -67,6 +67,8 @@ pub struct Plan {
     strangers: bool,
     /// The fault profile every packet arriving at a device meets ([`Plan::faults`]).
     faults: Option<Faults>,
+    /// No device runs the heap data layer ([`Plan::objects_only`]).
+    objects_only: bool,
 }
 
 impl Plan {
@@ -137,6 +139,12 @@ impl Plan {
     /// `d`'s host makes no link grants: its `IntroPolicy::grant_for` is zero.
     pub fn no_link_grants(&mut self, d: Dev) {
         self.devices[d.0].link_grants = false;
+    }
+
+    /// The devices run no heap data layer ([`World::spaces`] panics): the case drives
+    /// `ndn-object` alone ([`World::objects`]), so no heap sync crosses the links it observes.
+    pub fn objects_only(&mut self) {
+        self.objects_only = true;
     }
 
     /// Add `device` of the self-certifying person whose root key is the Ed25519 secret
@@ -754,6 +762,7 @@ impl World {
         for (i, p) in plan.devices.iter().enumerate() {
             let attached = match p.stolen_from {
                 Some(_) => None,
+                None if plan.objects_only => None,
                 None => Some(provider.attach(&net.fabric, &net.specs[i]).await?),
             };
             spaces.push(attached);
@@ -1400,6 +1409,15 @@ impl World {
         self.provider
             .stored_names(self.net.spec(d))
             .map_err(|e| Failure::new(format!("cannot list the store: {e:#}")))
+    }
+
+    /// `d`'s objects (`ndn-object` on its node, serving its own name), started at the first ask
+    /// and the same handle after.
+    pub async fn objects(&self, d: Dev) -> Result<Arc<dyn crate::objects::Objects>, Failure> {
+        self.provider
+            .objects(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no objects on device {}: {e:#}", d.0)))
     }
 
     /// Let `d` of virtual time pass.

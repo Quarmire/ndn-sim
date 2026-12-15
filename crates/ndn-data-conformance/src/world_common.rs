@@ -1204,6 +1204,7 @@ impl Common {
             old_root: OldRoot::Compromised,
             kept_kits: &[],
             cuts: &[],
+            at: None,
         };
         // N+1 by the kit, N+2 by the new root.
         let recovery = ndn_cert::recovery_version(kit.as_ref(), &held, &plan).await?;

@@ -14,17 +14,32 @@ classification = "research"
 name = "ndn-data-conformance"
 path = "src/main.rs"
 
+# The store cost table (SHAPES-DATA-CORE §13.2): `ndn-object` against `ndn-heap`, release only.
+[[bin]]
+name = "store_cost"
+path = "src/bin/store_cost.rs"
+
 [dependencies]
 ndn-sim     = { path = "../ndn-sim" }
 ndn-app     = { workspace = true }
 ndn-security = { workspace = true }
-ndn-sync    = { workspace = true }
+# `store-fjall`: the on-disk `BackendStore` the store cost table measures on (`store_cost`).
+ndn-sync    = { workspace = true, features = ["store-fjall"] }
 # Introduction codes the cases alter; anchor links the provider adopts.
 ndn-trust-envelope = { workspace = true }
 # The data layer on every device (`new_reference`).
 # `adversary`: a member holding a channel's key seals frames and checkpoints as a compromised
 # holder would (the channel cases c19-c22); off in every shipped build.
 ndn-heap    = { workspace = true, features = ["adversary"] }
+# The object store and versions the `ob*` and `fng*` cases run on (`new_objects`), the signer
+# their versions are signed through, and the refusals they answer.
+ndn-object  = { workspace = true }
+ndn-signer  = { workspace = true }
+ndn-refusal = { workspace = true }
+# A device's objects warn when serving its name ends (`new_objects`).
+tracing     = { workspace = true }
+# A device's served object prefixes run with the multicast strategy (`new_objects`).
+ndn-strategy = { workspace = true }
 # The introductions the cases run over (`new_reference`, `new_invite`).
 ndn-invite  = { workspace = true }
 # A device's sync groups set up as a daemon's libraries set them up (`new_reference`).

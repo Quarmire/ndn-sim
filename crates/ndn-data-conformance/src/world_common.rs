@@ -795,7 +795,7 @@ impl Common {
         let (root, held) = self.authority(&by.person)?;
         let (keys, proposals): (Vec<Name>, Vec<Proposed>) = revoked.into_iter().unzip();
         let cuts: Vec<_> = proposals.iter().map(|p| p.cut.clone()).collect();
-        let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, &keys, &cuts)
+        let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, &keys, &cuts, None)
             .await?
             .with_context(|| format!("{keys:?} are revoked already; nothing to sign"))?;
         let version = bump.context.version();
@@ -857,6 +857,7 @@ impl Common {
             key,
             std::slice::from_ref(full),
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await?
         .with_context(|| format!("{full} is re-admitted already; nothing to sign"))?;
@@ -1158,7 +1159,9 @@ impl Common {
             root.as_ref(),
             &held,
             &anchor,
+            None,
             &ndn_cert::KeysToEnd::default(),
+            None,
         )
         .await?;
         self.publish(ns, [bump.data]);
@@ -1207,7 +1210,7 @@ impl Common {
             at: None,
         };
         // N+1 by the kit, N+2 by the new root.
-        let recovery = ndn_cert::recovery_version(kit.as_ref(), &held, &plan).await?;
+        let recovery = ndn_cert::recovery_version(kit.as_ref(), &held, &plan, None).await?;
         let reissued = ndn_cert::reissue_version(new_root.as_ref(), &recovery.bump.data).await?;
         // Every key revoked with a cut is certified again by the new root, so its versions in
         // the cut keep a chain to an anchor once the old root is revoked.

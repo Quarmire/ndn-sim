@@ -32,10 +32,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ndn_app::{AppError, Connection};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
-use ndn_object::{Draft, ObjectRoot, Objects, Oid, Store, Value};
+use ndn_object::{Draft, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
 use ndn_packet::encode::DataBuilder;
 use ndn_security::{Ed25519Signer, SecurityManager, SignedTrustContext, TrustSchema, Validator};
-use ndn_signer::{LocalSigner, PacketSigner};
+use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sync::{BackendStore, DataStore, MemoryStore};
 
 /// The operations, in the order each round runs them.
@@ -80,6 +80,8 @@ struct Subjects {
     signer: Arc<dyn PacketSigner>,
     heap: Heap,
     policy: ndn_object::VersionName,
+    /// The claim every draft signs under: lane 0 of the policy's stream.
+    claim: Claim,
     n: u64,
 }
 
@@ -90,20 +92,29 @@ impl Subjects {
         let own = ed.public_key_bytes();
         let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(ed)));
         let store = Store::open(object_store).expect("the object store opens");
+        let ledger = Arc::new(LocalLedger::open(store.clone(), &[own]).expect("the ledger opens"));
         let objects = Objects::open(
-            store.clone(),
+            Arc::clone(&ledger),
             name("/bench/object"),
             Arc::clone(&signer),
             own,
         )
         .expect("the objects open");
+        let oid = Oid {
+            root: ObjectRoot::derived(&name("/bench/object"), b"policy"),
+            readable: Vec::new(),
+        };
+        let claim = ledger
+            .claim(objects.key_digest(), &oid.pid(), [0; 16])
+            .await
+            .expect("the policy's stream is claimed");
         let policy = objects
             .put(Draft {
-                oid: None,
+                oid: Some(oid),
                 kind: 1,
                 parents: Vec::new(),
                 policy: None,
-                lane: 0,
+                claim: claim.clone(),
                 value: Value::Plain(Bytes::from_static(b"cost")),
             })
             .await
@@ -114,6 +125,7 @@ impl Subjects {
             signer,
             heap: heap(heap_store).await,
             policy,
+            claim,
             n: 0,
         }
     }
@@ -128,7 +140,7 @@ impl Subjects {
             kind: 16,
             parents: Vec::new(),
             policy: Some(self.policy.clone()),
-            lane: 0,
+            claim: self.claim.clone(),
             value: Value::Plain(octets(self.n, len)),
         }
     }

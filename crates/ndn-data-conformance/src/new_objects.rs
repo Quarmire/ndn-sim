@@ -21,12 +21,13 @@ use bytes::Bytes;
 use ndn_app::{EngineAppExt, ForwarderEngine};
 use ndn_heap::Name;
 use ndn_object::{
-    Admitted, Alert, Draft, Forget, Inserted, Net, ObjectRoot, Oid, Store, Value, VersionName,
+    Admitted, Alert, Draft, Forget, Inserted, LocalLedger, Net, ObjectRoot, Oid, Store, Value,
+    VersionName,
 };
 use ndn_packet::encode::DataBuilder;
 use ndn_refusal::{NextStep, Refused};
 use ndn_security::{Signer, TrustError};
-use ndn_signer::{LocalSigner, PacketSigner};
+use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sim::{Fabric, NodeId};
 use ndn_sync::DataStore;
 use tokio_util::sync::CancellationToken;
@@ -143,8 +144,9 @@ impl NewObjects {
     async fn start(&self, disk: Arc<CrashStore>) -> Result<(), Failure> {
         let store =
             Store::open(Arc::clone(&disk) as Arc<dyn DataStore>).map_err(refused("open"))?;
+        let ledger = LocalLedger::open(store, &[self.own]).map_err(refused("open the ledger"))?;
         let objects = ndn_object::Objects::open(
-            store,
+            Arc::new(ledger),
             self.writer.clone(),
             Arc::clone(&self.signer),
             self.own,
@@ -202,26 +204,57 @@ impl NewObjects {
         VersionName::parse(name.clone()).map_err(refused("a version Name"))
     }
 
-    fn draft(&self, d: ObjectDraft) -> Result<Draft, Failure> {
+    /// The claim on lane `lane` of `pid`'s stream: instance `i` claims lane `i`, so the lanes
+    /// below are claimed first, each by its own instance (a live claim is returned unchanged).
+    async fn claim(run: &Run, pid: &Name, lane: u16) -> Result<Claim, Failure> {
+        let ledger = run.objects.ledger();
+        let digest = run.objects.key_digest();
+        let mut claim = None;
+        for i in 0..=lane {
+            let mut instance = [0u8; 16];
+            instance[..2].copy_from_slice(&i.to_be_bytes());
+            claim = Some(
+                ledger
+                    .claim(digest, pid, instance)
+                    .await
+                    .map_err(refused("claim"))?,
+            );
+        }
+        let claim = claim.unwrap_or_else(|| unreachable!("lane 0 is always claimed"));
+        if claim.stream.lane != lane {
+            return Err(Failure::new(format!(
+                "lane {lane} of {pid} is held by another instance (got lane {})",
+                claim.stream.lane
+            )));
+        }
+        Ok(claim)
+    }
+
+    async fn draft(&self, run: &Run, d: ObjectDraft) -> Result<Draft, Failure> {
         let parents = d
             .parents
             .iter()
             .map(Self::version)
             .collect::<Result<Vec<_>, _>>()?;
         let policy = d.policy.as_ref().map(Self::version).transpose()?;
+        let oid = Oid {
+            root: ObjectRoot::derived(&self.writer, &d.id),
+            readable: d
+                .readable
+                .into_iter()
+                .map(|c| ndn_packet::NameComponent::generic(Bytes::from(c)))
+                .collect(),
+        };
+        let pid = match &policy {
+            Some(p) => p.pid(),
+            None => oid.pid(),
+        };
         Ok(Draft {
-            oid: Some(Oid {
-                root: ObjectRoot::derived(&self.writer, &d.id),
-                readable: d
-                    .readable
-                    .into_iter()
-                    .map(|c| ndn_packet::NameComponent::generic(Bytes::from(c)))
-                    .collect(),
-            }),
+            oid: Some(oid),
             kind: d.kind,
             parents,
             policy,
-            lane: d.lane,
+            claim: Self::claim(run, &pid, d.lane).await?,
             value: Value::Plain(d.value),
         })
     }
@@ -342,21 +375,21 @@ impl Objects for NewObjects {
     }
 
     async fn put(&self, draft: ObjectDraft) -> Result<Name, Failure> {
-        let draft = self.draft(draft)?;
         let run = self.run()?;
+        let draft = self.draft(&run, draft).await?;
         let v = run.objects.put(draft).await.map_err(refused("put"))?;
         Ok(v.name().clone())
     }
 
     async fn put_many(&self, drafts: Vec<ObjectDraft>) -> Result<Vec<Name>, Failure> {
-        let drafts = drafts
-            .into_iter()
-            .map(|d| self.draft(d))
-            .collect::<Result<Vec<_>, _>>()?;
         let run = self.run()?;
+        let mut ds = Vec::with_capacity(drafts.len());
+        for d in drafts {
+            ds.push(self.draft(&run, d).await?);
+        }
         let vs = run
             .objects
-            .put_many(drafts)
+            .put_many(ds)
             .await
             .map_err(refused("put_many"))?;
         Ok(vs.into_iter().map(|v| v.name().clone()).collect())
@@ -399,13 +432,12 @@ impl Objects for NewObjects {
             .into_iter()
             .map(|a| match a {
                 Alert::RolledBack {
-                    policy,
-                    lane,
+                    stream,
                     reserved,
                     seen,
                 } => ObjectAlert::RolledBack {
-                    policy,
-                    lane,
+                    pid: stream.pid,
+                    lane: stream.lane,
                     reserved,
                     seen,
                 },

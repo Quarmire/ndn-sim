@@ -105,8 +105,9 @@ pub enum ObjectAlert {
     /// One of its own versions, validly signed by its key, above what it had reserved: it was
     /// restored from an older image.
     RolledBack {
-        /// The stream's policy object prefix.
-        policy: Name,
+        /// The stream's policy id (root ‖ readable; the stream is keyed by the signing key's
+        /// digest, this and the lane).
+        pid: Name,
         /// The stream's lane.
         lane: u16,
         /// What it had reserved.

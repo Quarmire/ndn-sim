@@ -143,6 +143,14 @@ pub(super) fn object_prefix(version: &Name) -> Name {
     Name::from_components(c[..c.len() - 1].iter().cloned())
 }
 
+/// A version Name's object id, root ‖ readable (for a `pol` version, its `pid`): the
+/// components between its keyword and its digest.
+pub(super) fn pid_of(version: &Name) -> Name {
+    let c = version.components();
+    let kw = c.iter().position(|x| x.typ == KEYWORD).unwrap_or(0);
+    Name::from_components(c[kw + 1..c.len() - 1].iter().cloned())
+}
+
 /// Where a version's pieces live: its object prefix, then keyword `piece`.
 pub(super) fn pieces_of(version: &Name) -> Name {
     object_prefix(version).append_component(NameComponent::keyword(Bytes::from_static(b"piece")))
@@ -162,7 +170,7 @@ fn object_fields(wire: &Bytes) -> Result<Vec<(u64, Bytes)>, Failure> {
     tlvs(body)
 }
 
-/// A version's `O_WSEQ`: (lane, seq).
+/// A version's `O_WSEQ` (signer key digest 32 ‖ lane ‖ seq, 42 octets): (lane, seq).
 pub(super) fn wseq(wire: &Bytes) -> Result<(u16, u64), Failure> {
     let fields = object_fields(wire)?;
     let v = fields
@@ -170,11 +178,11 @@ pub(super) fn wseq(wire: &Bytes) -> Result<(u16, u64), Failure> {
         .find(|(t, _)| *t == O_WSEQ)
         .map(|(_, v)| v)
         .ok_or_else(|| Failure::new("a version without O_WSEQ"))?;
-    if v.len() != 10 {
+    if v.len() != 42 {
         return Err(Failure::new(format!("O_WSEQ of {} octets", v.len())));
     }
-    let lane = u16::from_be_bytes([v[0], v[1]]);
-    let seq = u64::from_be_bytes(v[2..10].try_into().expect("8 octets"));
+    let lane = u16::from_be_bytes([v[32], v[33]]);
+    let seq = u64::from_be_bytes(v[34..42].try_into().expect("8 octets"));
     Ok((lane, seq))
 }
 
@@ -188,15 +196,16 @@ pub(super) fn wprev(wire: &Bytes) -> Result<Option<Name>, Failure> {
         .transpose()
 }
 
-/// A version's `O_POLICY` without its digest: with the signer's key and the lane, its stream.
-pub(super) fn stream_policy(wire: &Bytes) -> Result<Option<Name>, Failure> {
+/// The `pid` of a version's `O_POLICY`: with the signer's key and the lane, its stream (a
+/// `pol` version carries none; its stream is its own `pid`).
+pub(super) fn stream_pid(wire: &Bytes) -> Result<Option<Name>, Failure> {
     let fields = object_fields(wire)?;
     fields
         .iter()
         .find(|(t, _)| *t == O_POLICY)
         .map(|(_, v)| {
             Name::decode(v.clone())
-                .map(|n| object_prefix(&n))
+                .map(|n| pid_of(&n))
                 .map_err(|e| Failure::new(format!("O_POLICY: {e}")))
         })
         .transpose()
@@ -282,8 +291,8 @@ fn name_value(name: &Name) -> Bytes {
     tlv.slice(n + m..)
 }
 
-/// An `OBJECT` with an inline value, encoded by hand: `O_KIND`, `O_POLICY` when given, `O_WSEQ`,
-/// `O_INLINE`.
+/// An `OBJECT` with an inline value, encoded by hand: `O_KIND`, `O_POLICY` when given, `O_WSEQ`
+/// (a signer digest of zeros, `lane`, `seq`), `O_INLINE`.
 pub(super) fn object(
     kind: u64,
     policy: Option<&Name>,
@@ -296,7 +305,8 @@ pub(super) fn object(
     if let Some(p) = policy {
         body.put_slice(&tlv(O_POLICY, &name_value(p)));
     }
-    let mut ws = lane.to_be_bytes().to_vec();
+    let mut ws = vec![0u8; 32];
+    ws.extend_from_slice(&lane.to_be_bytes());
     ws.extend_from_slice(&seq.to_be_bytes());
     body.put_slice(&tlv(O_WSEQ, &ws));
     body.put_slice(&tlv(O_INLINE, inline));

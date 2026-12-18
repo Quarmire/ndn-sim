@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use super::ob_kit::{draft, fetched, object_prefix, policy, stream_policy, value, wseq};
+use super::ob_kit::{draft, fetched, pid_of, policy, stream_pid, value, wseq};
 use crate::case::{Case, CaseFuture, Failure};
 use crate::ensure;
 use crate::feature::Feature;
@@ -94,13 +94,13 @@ fn run(w: &World) -> CaseFuture<'_> {
         fetched(w, &*alice, &v3).await?;
         let alerts = alice.alerts();
         let rolled = alerts.iter().any(|a| {
-            matches!(a, ObjectAlert::RolledBack { policy, lane, seen: s, .. }
-                if *policy == object_prefix(&pol) && *lane == seen.0 && *s == seen.1)
+            matches!(a, ObjectAlert::RolledBack { pid, lane, seen: s, .. }
+                if *pid == pid_of(&pol) && *lane == seen.0 && *s == seen.1)
         });
         ensure!(
             rolled,
             "Alice raised no RolledBack at WSEQ {seen:?} of {}: {alerts:?}",
-            object_prefix(&pol)
+            pid_of(&pol)
         );
 
         let v4 = alice
@@ -123,7 +123,7 @@ fn run(w: &World) -> CaseFuture<'_> {
 
         let mut positions = BTreeSet::new();
         for v in &signed {
-            let stream = stream_policy(v)?.unwrap_or_else(|| object_prefix(&pol));
+            let stream = stream_pid(v)?.unwrap_or_else(|| pid_of(&pol));
             let (lane, seq) = wseq(v)?;
             ensure!(
                 positions.insert((stream.to_string(), lane, seq)),

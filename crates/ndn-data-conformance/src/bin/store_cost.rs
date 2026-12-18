@@ -230,6 +230,7 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
         .expect("the marks attached");
     let store = Store::open(ds).expect("the object store opens");
     let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
+    let own_key = ed.key_name().clone();
     let objects = Arc::new(
         Objects::open_unreplayed(
             Arc::clone(&ledger),
@@ -250,7 +251,7 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
     let policy = Policy::open(
         Arc::clone(&objects),
         records,
-        Arc::new(ValidatorTrust::new(validator, now_ms)) as Arc<dyn Trust>,
+        Arc::new(ValidatorTrust::new(validator, own_key, now_ms)) as Arc<dyn Trust>,
         sources,
     )
     .await

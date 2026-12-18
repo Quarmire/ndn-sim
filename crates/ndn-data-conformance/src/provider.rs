@@ -45,6 +45,9 @@ pub struct DeviceSpec {
     /// Its host's introductions make link grants (`IntroPolicy::grant_for` is the default);
     /// `false`: `grant_for` is zero, and the device grants no link.
     pub link_grants: bool,
+    /// The persons, by namespace, whose trust context and certificates its node does not hold
+    /// until it adopts them by name ([`Plan::unheld`](crate::world::Plan)).
+    pub unheld: Vec<Name>,
 }
 
 impl DeviceSpec {

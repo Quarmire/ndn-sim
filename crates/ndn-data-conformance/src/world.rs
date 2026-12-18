@@ -54,6 +54,9 @@ struct Planned {
     genesis: Option<[u8; 32]>,
     /// Its host's introductions make link grants ([`Plan::no_link_grants`]).
     link_grants: bool,
+    /// The devices whose person's trust context and certificates this device's node does not
+    /// hold ([`Plan::unheld`]).
+    unheld: Vec<Dev>,
 }
 
 /// The devices a case needs, declared before the fabric starts.
@@ -144,6 +147,14 @@ impl Plan {
         self.devices[d.0].link_grants = false;
     }
 
+    /// `holder`'s node does not hold the trust context and certificates of `of`'s person: it
+    /// judges that person's data only once it adopted the person by name, as a host adopts a
+    /// self-certifying person (`of` is planned [`self_certifying`](Self::self_certifying)). Its
+    /// link still routes every person's names: reaching is not trusting.
+    pub fn unheld(&mut self, holder: Dev, of: Dev) {
+        self.devices[holder.0].unheld.push(of);
+    }
+
     /// The devices run no heap data layer ([`World::spaces`] panics): the case drives
     /// `ndn-object` alone ([`World::objects`]), so no heap sync crosses the links it observes.
     pub fn objects_only(&mut self) {
@@ -173,6 +184,14 @@ impl Plan {
         d
     }
 
+    /// [`self_certifying`](Self::self_certifying), the device a member of its person
+    /// (`<person>/member/<who>`, as [`member`](Self::member)).
+    pub fn self_certifying_member(&mut self, genesis: [u8; 32], who: &str) -> Dev {
+        let d = self.self_certifying(genesis, who);
+        self.devices[d.0].role = Some("member".to_owned());
+        d
+    }
+
     fn add(&mut self, person: &str, device: &str) -> Dev {
         self.devices.push(Planned {
             person: person.to_owned(),
@@ -181,6 +200,7 @@ impl Plan {
             stolen_from: None,
             genesis: None,
             link_grants: true,
+            unheld: Vec::new(),
         });
         Dev(self.devices.len() - 1)
     }
@@ -195,6 +215,7 @@ impl Plan {
             stolen_from: Some(victim),
             genesis: None,
             link_grants: true,
+            unheld: Vec::new(),
         });
         Dev(self.devices.len() - 1)
     }
@@ -268,6 +289,17 @@ impl Net {
                 person_writes: plan.person_writes,
                 genesis: p.genesis,
                 link_grants: p.link_grants,
+                unheld: p
+                    .unheld
+                    .iter()
+                    .map(|d| {
+                        let o = &plan.devices[d.0];
+                        match &o.genesis {
+                            Some(genesis) => Ok(self_certifying_person(genesis)),
+                            None => format!("/{}", o.person).parse(),
+                        }
+                    })
+                    .collect::<Result<_, _>>()?,
             };
             let mut node_profile = profile(&spec);
             node_profile.clock_skew.get_or_insert(ClockSkew::NONE);

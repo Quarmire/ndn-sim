@@ -144,18 +144,19 @@ pub(crate) struct Common {
     case: Mutex<Case>,
 }
 
-/// The schema of a person whose devices write under the person (SHAPES-R47 rule P, as
+/// The schema of `person`, whose devices write under the person (SHAPES-R47 rule P, as
 /// `ndn-policy`'s own tests state it): the person's key signs anything under the person,
 /// certificates included, and the keys of its `admin` and `member` devices write anything
-/// under it.
-fn person_writes_schema() -> anyhow::Result<TrustSchema> {
+/// under it. The namespace is written literally, so a self-certifying one (`/user/<0xA1>`, two
+/// components) is covered as a one-component one is.
+fn person_writes_schema(person: &Name) -> anyhow::Result<TrustSchema> {
     let mut s = TrustSchema::new();
     for rule in [
-        "/<p>/<**r> => /<p>/KEY/<k>",
-        "/<p>/<**r> => /<p>/admin/<d>/KEY/<k>",
-        "/<p>/<**r> => /<p>/member/<d>/KEY/<k>",
+        format!("{person}/<**r> => {person}/KEY/<k>"),
+        format!("{person}/<**r> => {person}/admin/<d>/KEY/<k>"),
+        format!("{person}/<**r> => {person}/member/<d>/KEY/<k>"),
     ] {
-        s.add_rule(SchemaRule::parse(rule).map_err(|e| anyhow::anyhow!("{rule}: {e:?}"))?);
+        s.add_rule(SchemaRule::parse(&rule).map_err(|e| anyhow::anyhow!("{rule}: {e:?}"))?);
     }
     Ok(s)
 }
@@ -586,7 +587,7 @@ impl Common {
                     .with_version(version)
                     .schema_authoritative()
                     .with_key_role(KeyRole::ROOT_DEVICE, root_device);
-                ctx.set_schema(person_writes_schema()?);
+                ctx.set_schema(person_writes_schema(person)?);
                 ctx
             } else {
                 ndn_cert::Role::DATA_REQUIRES_CUT.into_iter().fold(
@@ -624,14 +625,22 @@ impl Common {
             .chain(devices.iter().map(|d| d.node))
             .collect();
         // A stranger's node holds its own person's context and certificates only: it validates
-        // nothing of another person until an introduction adopts that person's anchor. The hub
-        // stands in for the network and its relays, which carry every person's packets.
+        // nothing of another person until an introduction adopts that person's anchor; a node
+        // planned not to hold a person (`DeviceSpec::unheld`) holds the rest. The hub stands in
+        // for the network and its relays, which carry every person's packets.
         let own: HashMap<NodeId, &Name> = devices
             .iter()
             .filter(|d| d.stranger)
             .map(|d| (d.node, &d.person))
             .collect();
-        let holds = |node: NodeId, person: &Name| own.get(&node).is_none_or(|p| *p == person);
+        let unheld: HashMap<NodeId, &[Name]> = devices
+            .iter()
+            .map(|d| (d.node, d.unheld.as_slice()))
+            .collect();
+        let holds = |node: NodeId, person: &Name| {
+            own.get(&node).is_none_or(|p| *p == person)
+                && unheld.get(&node).is_none_or(|u| !u.contains(person))
+        };
         for &node in &case.nodes {
             let engine = fabric
                 .engine_of(node)
@@ -710,7 +719,12 @@ impl Common {
             let link = fabric
                 .face_between(spec.node, hub)
                 .with_context(|| format!("node {} has no link to the hub", spec.node))?;
-            let people: Vec<&Name> = anchors.keys().filter(|p| holds(spec.node, p)).collect();
+            // Reaching is not trusting: the link routes every person a node is planned not to
+            // hold, so it can fetch that person's names to adopt it.
+            let people: Vec<&Name> = anchors
+                .keys()
+                .filter(|p| holds(spec.node, p) || spec.unheld.contains(p))
+                .collect();
             for person in &people {
                 ndn_namespace::sync_group::carry(&engine, person);
             }

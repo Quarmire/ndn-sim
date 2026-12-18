@@ -162,7 +162,11 @@ impl NewPolicy {
         let policy = ndn_policy::Policy::open(
             Arc::clone(&objects),
             Arc::new(MemoryStore::new()) as Arc<dyn DataStore>,
-            Arc::new(ValidatorTrust::new(Arc::clone(&validator), now_ms)) as Arc<dyn Trust>,
+            Arc::new(ValidatorTrust::new(
+                Arc::clone(&validator),
+                key_name.clone(),
+                now_ms,
+            )) as Arc<dyn Trust>,
             sources,
         )
         .await
@@ -364,6 +368,17 @@ fn version(name: &Name) -> Result<VersionName, Failure> {
     VersionName::parse(name.clone()).map_err(refused("a version Name"))
 }
 
+/// The namespace `<ns>` of a trust-context Name `<ns>/32=trust-context/…` (a version, or the
+/// metadata pointing to the newest); `None` for any other Name.
+fn context_namespace(name: &Name) -> Option<Name> {
+    let keyword = NameComponent::keyword(Bytes::from_static(
+        ndn_security::trust_context::TRUST_CONTEXT_KEYWORD,
+    ));
+    let c = name.components();
+    let at = c.iter().position(|x| *x == keyword)?;
+    Some(Name::from_components(c[..at].iter().cloned()))
+}
+
 /// A refusal of `what` as a failure carrying its next step and its reason's kind.
 fn refused(what: &'static str) -> impl Fn(Refused) -> Failure {
     move |r: Refused| {
@@ -527,6 +542,25 @@ impl Policy for NewPolicy {
     }
 
     async fn fetch(&self, name: &Name) -> Result<Admission, Failure> {
+        // A trust context a verdict wanted (its genesis, or the pointer to its newest version):
+        // the namespace is adopted by its name alone, as a host adopts a self-certifying person
+        // — the genesis checked against the name, the newest reached from it by continuity —
+        // and the policy retries what waited on it.
+        if let Some(ns) = context_namespace(name) {
+            if self.validator.keyring().held(&ns).is_none() {
+                let link = ndn_cert::AnchorLink::by_name(&ns)
+                    .map_err(|e| Failure::new(format!("{name}: no link by name: {e}")))?;
+                ndn_identity::adopt_anchor_link_via_engine(
+                    &self.engine,
+                    self.validator.keyring(),
+                    &link,
+                )
+                .await
+                .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
+                self.refresh().await?;
+            }
+            return Ok(Admission::Stored);
+        }
         let wire = self.net.fetch(name, None).await.map_err(refused("fetch"))?;
         if VersionName::parse(name.clone()).is_ok() {
             return self.admit(wire).await;

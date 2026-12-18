@@ -1,25 +1,36 @@
-//! `store_cost [--rounds N]` — the store cost table of SHAPES-DATA-CORE §13.2: what
-//! `ndn-object` pays per store operation against `ndn-heap`'s equivalent, on `ndn-sync`'s
-//! `MemoryStore` and on its `BackendStore` over fjall in a scratch directory under
-//! `/tmp/ObjectConformance/`. Run it in release (`cargo run --release -p ndn-data-conformance
-//! --bin store_cost`).
+//! `store_cost [--rounds N]` — the store cost table of SHAPES-DATA-CORE §13.2 and stage 3's
+//! `m1` (§13.3 Measurement, §13.2a): what `ndn-object` pays per store operation against
+//! `ndn-heap`'s equivalent, on `ndn-sync`'s `MemoryStore` and on its `BackendStore` over fjall
+//! in a scratch directory under `/tmp/ObjectConformance/`. Run it in release (`cargo run
+//! --release -p ndn-data-conformance --bin store_cost`).
 //!
-//! The operations, each timed by the wall clock around exactly the calls named, one call pair
-//! per sample, on a current-thread tokio runtime:
+//! The operations, each timed by the wall clock around exactly the calls named, on a
+//! current-thread tokio runtime, at each size of 1 KiB, 64 KiB and 1 MiB:
 //!
 //! - `object insert+fetch 1KiB`: `ndn_object::Store::insert` of a Data of 1,024 octets of
 //!   Content signed (Ed25519) before the clock starts, then `Store::fetch` of its Name. No
 //!   signing is timed.
-//! - `object put+value 1KiB`: `ndn_object::Objects::put` of a 1,024-octet draft (inline: encode,
-//!   sign, one store write) then `Objects::value` of it with no network.
-//! - `heap put+kept 1KiB`: `ndn_heap::Heap::put` of 1,024 octets at a fresh path of a public
-//!   space, `durable: Some(false)` (returns once applied, as `Objects::put` does; no flush),
-//!   then `Heap::kept` of that path. Signing is timed, as heap's put signs.
-//! - `object put+value 1MiB`: `Objects::put` of a 1,048,576-octet draft (pieces: split, digest,
-//!   manifest, sign the envelope, one store write) then `Objects::value` (join and check every
-//!   piece) with no network.
-//! - `heap put+kept 1MiB`: `Heap::put` of 1,048,576 octets (pieces, `durable: Some(false)`)
-//!   then `Heap::kept` (the value read whole from its pieces).
+//! - `stage-2 path put+value`: `Objects::put` of a draft (encode, sign, `LocalLedger`
+//!   positions and signed record, one store write; pieces above 1 KiB) then `Objects::value`
+//!   with no network, on objects of their own with no `Policy` (no admission, no judge, no
+//!   heads).
+//! - `ledger reserve`: `LocalLedger::reserve` of one position on a claim of its own (lane 1),
+//!   the ledger's stand-alone verb, timed alone; `put` pays it once per version. An untimed
+//!   1-octet version on that lane then closes the reservation. The ledger's other
+//!   per-version write (`signed`: the `pend/` record and the stream's `last`, one `apply`) is
+//!   inside `put` and is not timed apart.
+//! - `m1 total`: the real write path, one sample of the five calls below in order, on objects
+//!   whose `Policy` (`ndn-policy`) judges them: `Objects` signing through `LocalSigner`, every
+//!   version on one `LocalLedger` claim of the policy's stream, under an in-force `pol`
+//!   version of the writer's own policy. Its parts are also lines of their own:
+//!   - `m1 put`: `Objects::put`;
+//!   - `m1 admit`: `Policy::admit` of the version's stored wire;
+//!   - `m1 judge`: `Policy::judge` of the version (must be `Valid`);
+//!   - `m1 heads`: `Policy::heads` of the version's object (must name it the winner);
+//!   - `m1 value`: `Objects::value`.
+//! - `heap put+kept`: `ndn_heap::Heap::put` at a fresh path of a public space,
+//!   `durable: Some(false)` (returns once applied, as `Objects::put` does; no flush), then
+//!   `Heap::kept` of that path. Signing is timed, as heap's put signs.
 //!
 //! Every round runs each operation once, in this order, on each store (round robin), so drift
 //! in the machine's load meets every operation alike. It prints the median and the 99th
@@ -27,28 +38,27 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ndn_app::{AppError, Connection};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
-use ndn_object::{Draft, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
+use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
+use ndn_packet::SignatureType;
 use ndn_packet::encode::DataBuilder;
-use ndn_security::{Ed25519Signer, SecurityManager, SignedTrustContext, TrustSchema, Validator};
+use ndn_policy::{
+    ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource, Trust,
+    ValidatorTrust, Verdict,
+};
+use ndn_security::{
+    CertCache, Certificate, Ed25519Signer, Keyring, MemorySuspectStore, SchemaRule,
+    SecurityManager, SignedTrustContext, Signer, SuspectMarks, SuspectStore, TrustSchema,
+    Validator,
+};
 use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sync::{BackendStore, DataStore, MemoryStore};
 
-/// The operations, in the order each round runs them.
-const OPS: [&str; 5] = [
-    "object insert+fetch 1KiB",
-    "object put+value 1KiB",
-    "heap put+kept 1KiB",
-    "object put+value 1MiB",
-    "heap put+kept 1MiB",
-];
-
-const SMALL: usize = 1024;
-const LARGE: usize = 1024 * 1024;
+const SIZES: [(usize, &str); 3] = [(1024, "1KiB"), (64 * 1024, "64KiB"), (1024 * 1024, "1MiB")];
 
 /// A face that sends nowhere and receives nothing: a node alone, which never waits for a peer.
 struct Alone;
@@ -72,128 +82,212 @@ fn name(s: &str) -> Name {
     s.parse().expect("a Name")
 }
 
-/// One store's subjects: ndn-object's store and objects on one `DataStore`, heap's space on
-/// another of the same kind.
-struct Subjects {
-    store: Store,
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The stage-2 path: objects with their own store and ledger and no `Policy`.
+struct Stage2 {
     objects: Objects,
-    signer: Arc<dyn PacketSigner>,
-    heap: Heap,
+    ledger: Arc<LocalLedger>,
     policy: ndn_object::VersionName,
     /// The claim every draft signs under: lane 0 of the policy's stream.
     claim: Claim,
+    /// A second claim, lane 1, that only the stand-alone `reserve` line uses.
+    spare: Claim,
+}
+
+/// The real write path of `m1`: objects judged by a `Policy` over a trust context of
+/// `/bench` (root key self-signed, the device key certified by it).
+struct Judged {
+    objects: Arc<Objects>,
+    policy: Policy,
+    p: PolicyId,
+    pv: ndn_object::VersionName,
+    claim: Claim,
+}
+
+/// One store's subjects: each over `DataStore`s of one kind.
+struct Subjects {
+    store: Store,
+    signer: Arc<dyn PacketSigner>,
+    stage2: Stage2,
+    judged: Judged,
+    heap: Heap,
     n: u64,
 }
 
-impl Subjects {
-    async fn new(object_store: Arc<dyn DataStore>, heap_store: Arc<dyn DataStore>) -> Self {
-        let key = name("/bench/object/KEY/1");
-        let ed = Ed25519Signer::from_seed(&[7; 32], key);
-        let own = ed.public_key_bytes();
-        let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(ed)));
-        let store = Store::open(object_store).expect("the object store opens");
-        let ledger = Arc::new(LocalLedger::open(store.clone(), &[own]).expect("the ledger opens"));
-        let objects = Objects::open(
+fn device_key() -> Ed25519Signer {
+    Ed25519Signer::from_seed(&[7; 32], name("/bench/admin/d/KEY/1"))
+}
+
+async fn stage2(ds: Arc<dyn DataStore>) -> Stage2 {
+    let ed = device_key();
+    let own = ed.public_key_bytes();
+    let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(ed)));
+    let store = Store::open(ds).expect("the object store opens");
+    let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
+    let objects =
+        Objects::open(Arc::clone(&ledger), name("/bench"), signer, own).expect("the objects open");
+    let oid = Oid {
+        root: ObjectRoot::derived(&name("/bench"), b"policy"),
+        readable: Vec::new(),
+    };
+    let claim = ledger
+        .claim(objects.key_digest(), &oid.pid(), [0; 16])
+        .await
+        .expect("the policy's stream is claimed");
+    let spare = ledger
+        .claim(objects.key_digest(), &oid.pid(), [1; 16])
+        .await
+        .expect("a second lane is claimed");
+    assert_ne!(claim.stream.lane, spare.stream.lane, "two lanes");
+    let policy = objects
+        .put(Draft {
+            oid: Some(oid),
+            kind: 1,
+            parents: Vec::new(),
+            policy: None,
+            claim: claim.clone(),
+            value: Value::Plain(Bytes::from_static(b"cost")),
+        })
+        .await
+        .expect("the policy is put");
+    Stage2 {
+        objects,
+        ledger,
+        policy,
+        claim,
+        spare,
+    }
+}
+
+/// `/bench`'s root key's anchor and its certificate of the device key.
+fn certificates(root: &Ed25519Signer, device: &Ed25519Signer) -> (Certificate, Certificate) {
+    let anchor = Certificate {
+        name: Arc::new(root.key_name().clone()),
+        public_key: Bytes::copy_from_slice(&root.public_key_bytes()),
+        valid_from: 0,
+        valid_until: u64::MAX,
+        issuer: None,
+        signed_region: None,
+        sig_value: None,
+        sig_type: SignatureType::SignatureEd25519,
+    };
+    let wire = DataBuilder::new(
+        device.key_name().clone().append("NA").append_version(1),
+        &device.public_key_bytes(),
+    )
+    .sign_sync(
+        SignatureType::SignatureEd25519,
+        Some(root.key_name()),
+        |r| root.sign_sync(r).expect("the root signs"),
+    );
+    let cert = Certificate::decode(&ndn_packet::Data::decode(wire).expect("a Data"))
+        .expect("a certificate");
+    (anchor, cert)
+}
+
+async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
+    let root = Ed25519Signer::from_seed(&[3; 32], name("/bench/KEY/0"));
+    let ed = device_key();
+    let own = ed.public_key_bytes();
+    let (anchor, cert) = certificates(&root, &ed);
+    let mut schema = TrustSchema::new();
+    for rule in [
+        "/<p>/<**r> => /<p>/KEY/<k>",
+        "/<p>/<**r> => /<p>/admin/<d>/KEY/<k>",
+    ] {
+        schema.add_rule(SchemaRule::parse(rule).expect("a schema rule"));
+    }
+    let ctx = SignedTrustContext::hierarchical(name("/bench"))
+        .with_version(1)
+        .schema_authoritative();
+    assert!(ctx.add_anchor(anchor));
+    ctx.set_schema(schema);
+    let keyring = Arc::new(Keyring::new());
+    keyring
+        .adopt(Arc::new(ctx))
+        .expect("the context is adopted");
+    let certs = Arc::new(CertCache::new());
+    certs.insert(cert);
+    let validator = Arc::new(Validator::with_keyring(
+        Arc::clone(&keyring),
+        certs,
+        None,
+        5,
+    ));
+    let marks = SuspectMarks::open(
+        Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>,
+        vec![name("/bench")],
+        now_ms,
+    )
+    .expect("the suspect marks open");
+    validator
+        .attach_suspect_marks(Arc::clone(&marks))
+        .expect("the marks attached");
+    let store = Store::open(ds).expect("the object store opens");
+    let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
+    let objects = Arc::new(
+        Objects::open_unreplayed(
             Arc::clone(&ledger),
-            name("/bench/object"),
-            Arc::clone(&signer),
+            name("/bench"),
+            Arc::new(LocalSigner::new(Arc::new(ed))) as Arc<dyn PacketSigner>,
             own,
         )
-        .expect("the objects open");
-        let oid = Oid {
-            root: ObjectRoot::derived(&name("/bench/object"), b"policy"),
-            readable: Vec::new(),
-        };
-        let claim = ledger
-            .claim(objects.key_digest(), &oid.pid(), [0; 16])
-            .await
-            .expect("the policy's stream is claimed");
-        let policy = objects
-            .put(Draft {
-                oid: Some(oid),
-                kind: 1,
-                parents: Vec::new(),
-                policy: None,
-                claim: claim.clone(),
-                value: Value::Plain(Bytes::from_static(b"cost")),
-            })
-            .await
-            .expect("the policy is put");
-        Subjects {
-            store,
-            objects,
-            signer,
-            heap: heap(heap_store).await,
-            policy,
-            claim,
-            n: 0,
-        }
-    }
-
-    fn draft(&mut self, len: usize) -> Draft {
-        self.n += 1;
-        Draft {
-            oid: Some(Oid {
-                root: ObjectRoot::derived(&name("/bench/object"), &self.n.to_be_bytes()),
-                readable: Vec::new(),
-            }),
-            kind: 16,
-            parents: Vec::new(),
-            policy: Some(self.policy.clone()),
-            claim: self.claim.clone(),
-            value: Value::Plain(octets(self.n, len)),
-        }
-    }
-
-    /// One sample of operation `op`.
-    async fn sample(&mut self, op: usize) -> Duration {
-        match op {
-            0 => {
-                self.n += 1;
-                let at = name("/bench/data").append(self.n.to_be_bytes());
-                let wire = self
-                    .signer
-                    .sign(DataBuilder::new(at.clone(), &octets(self.n, SMALL)))
-                    .await
-                    .expect("the Data is signed");
-                let start = Instant::now();
-                self.store.insert(wire).expect("inserted");
-                let got = self.store.fetch(&at).expect("fetched");
-                let took = start.elapsed();
-                assert!(got.is_some(), "the inserted Data is held");
-                took
-            }
-            1 | 3 => {
-                let d = self.draft(if op == 1 { SMALL } else { LARGE });
-                let start = Instant::now();
-                let v = self.objects.put(d).await.expect("put");
-                let got = self.objects.value(&v, None).await.expect("value");
-                let took = start.elapsed();
-                assert!(
-                    matches!(got, Value::Plain(b) if b.len() == if op == 1 { SMALL } else { LARGE })
-                );
-                took
-            }
-            _ => {
-                self.n += 1;
-                let len = if op == 2 { SMALL } else { LARGE };
-                let path = name("/p").append(self.n.to_be_bytes());
-                let bytes = octets(self.n, len);
-                let opts = PutOptions {
-                    durable: Some(false),
-                    ..PutOptions::default()
-                };
-                let start = Instant::now();
-                self.heap.put(&path, bytes, opts).await.expect("heap put");
-                let got = self.heap.kept(&path).await.expect("heap kept");
-                let took = start.elapsed();
-                assert!(
-                    got.is_some_and(|i| i.bytes.len() == len),
-                    "heap holds the value"
-                );
-                took
-            }
-        }
+        .expect("the objects open"),
+    );
+    let sources: Vec<Arc<dyn RevocationSource>> = vec![
+        Arc::new(MarkRevocations::new(
+            marks,
+            Arc::clone(&keyring),
+            Arc::clone(&objects),
+        )),
+        Arc::new(ContextRevocations::new(keyring)),
+    ];
+    let policy = Policy::open(
+        Arc::clone(&objects),
+        records,
+        Arc::new(ValidatorTrust::new(validator, now_ms)) as Arc<dyn Trust>,
+        sources,
+    )
+    .await
+    .expect("the policy opens");
+    let oid = Oid {
+        root: ObjectRoot::derived(&name("/bench"), b"policy"),
+        readable: Vec::new(),
+    };
+    let claim = ledger
+        .claim(objects.key_digest(), &oid.pid(), [0; 16])
+        .await
+        .expect("the policy's stream is claimed");
+    let p = policy
+        .create(
+            &claim,
+            oid,
+            // The owner writes under its own policy; P_WRITER lists only other persons.
+            PolicyBody {
+                scope: vec![Name::root()],
+                ..PolicyBody::default()
+            },
+        )
+        .await
+        .expect("the policy is created");
+    let pv = policy
+        .policy_heads(&p)
+        .await
+        .expect("the policy's heads")
+        .into_iter()
+        .next()
+        .expect("the created version");
+    Judged {
+        objects,
+        policy,
+        p,
+        pv,
+        claim,
     }
 }
 
@@ -205,6 +299,160 @@ fn octets(n: u64, len: usize) -> Bytes {
             .map(|i| seed[i % 8] ^ (i as u8).wrapping_mul(31))
             .collect::<Vec<_>>(),
     )
+}
+
+/// One round's samples, by line label.
+type Samples = Vec<(String, Duration)>;
+
+impl Subjects {
+    async fn new(kind: impl Fn(&str) -> Arc<dyn DataStore>) -> Self {
+        let stage2 = stage2(kind("stage2")).await;
+        let judged = judged(kind("judged"), kind("records")).await;
+        let raw = kind("raw");
+        Subjects {
+            store: Store::open(raw).expect("the raw store opens"),
+            signer: Arc::new(LocalSigner::new(Arc::new(device_key()))),
+            stage2,
+            judged,
+            heap: heap(kind("heap")).await,
+            n: 0,
+        }
+    }
+
+    fn oid(&mut self) -> Oid {
+        self.n += 1;
+        Oid {
+            root: ObjectRoot::derived(&name("/bench"), &self.n.to_be_bytes()),
+            readable: Vec::new(),
+        }
+    }
+
+    /// One round: every operation once, in order.
+    async fn round(&mut self, out: &mut Samples) {
+        self.n += 1;
+        let at = name("/bench/data").append(self.n.to_be_bytes());
+        let wire = self
+            .signer
+            .sign(DataBuilder::new(at.clone(), &octets(self.n, 1024)))
+            .await
+            .expect("the Data is signed");
+        let start = Instant::now();
+        self.store.insert(wire).expect("inserted");
+        let got = self.store.fetch(&at).expect("fetched");
+        out.push(("object insert+fetch 1KiB".into(), start.elapsed()));
+        assert!(got.is_some(), "the inserted Data is held");
+
+        let start = Instant::now();
+        self.stage2
+            .ledger
+            .reserve(&self.stage2.spare, 1)
+            .await
+            .expect("reserved");
+        out.push(("ledger reserve".into(), start.elapsed()));
+        // Untimed: a version signed on the spare lane closes that reservation, as a writer's
+        // next `put` would (a claim holds at most 4 open reservations).
+        let oid = self.oid();
+        self.stage2
+            .objects
+            .put(Draft {
+                oid: Some(oid),
+                kind: KIND_DATA_MIN,
+                parents: Vec::new(),
+                policy: Some(self.stage2.policy.clone()),
+                claim: self.stage2.spare.clone(),
+                value: Value::Plain(Bytes::from_static(b"close")),
+            })
+            .await
+            .expect("the spare lane's version is put");
+
+        for (len, size) in SIZES {
+            self.stage2_sample(len, size, out).await;
+            self.m1_sample(len, size, out).await;
+            self.heap_sample(len, size, out).await;
+        }
+    }
+
+    async fn stage2_sample(&mut self, len: usize, size: &str, out: &mut Samples) {
+        let oid = self.oid();
+        let d = Draft {
+            oid: Some(oid),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            policy: Some(self.stage2.policy.clone()),
+            claim: self.stage2.claim.clone(),
+            value: Value::Plain(octets(self.n, len)),
+        };
+        let start = Instant::now();
+        let v = self.stage2.objects.put(d).await.expect("put");
+        let got = self.stage2.objects.value(&v, None).await.expect("value");
+        out.push((format!("stage-2 path put+value {size}"), start.elapsed()));
+        assert!(matches!(got, Value::Plain(b) if b.len() == len));
+    }
+
+    async fn m1_sample(&mut self, len: usize, size: &str, out: &mut Samples) {
+        let oid = self.oid();
+        let j = &self.judged;
+        let d = Draft {
+            oid: Some(oid.clone()),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            policy: Some(j.pv.clone()),
+            claim: j.claim.clone(),
+            value: Value::Plain(octets(self.n, len)),
+        };
+        let t0 = Instant::now();
+        let v = j.objects.put(d).await.expect("put");
+        let t1 = Instant::now();
+        let wire = j
+            .objects
+            .store()
+            .fetch(v.name())
+            .expect("fetched")
+            .expect("the version is held");
+        j.policy.admit(wire).await.expect("admitted");
+        let t2 = Instant::now();
+        let verdict = j.policy.judge(&v).await;
+        let t3 = Instant::now();
+        let heads = j.policy.heads(&j.p, &oid.pid()).await.expect("heads");
+        let t4 = Instant::now();
+        let got = j.objects.value(&v, None).await.expect("value");
+        let t5 = Instant::now();
+        assert!(matches!(verdict, Verdict::Valid), "judged {verdict:?}");
+        assert_eq!(
+            heads.winner.as_ref(),
+            Some(&v),
+            "the version heads its object"
+        );
+        assert!(matches!(got, Value::Plain(b) if b.len() == len));
+        for (part, took) in [
+            ("total", t5 - t0),
+            ("put", t1 - t0),
+            ("admit", t2 - t1),
+            ("judge", t3 - t2),
+            ("heads", t4 - t3),
+            ("value", t5 - t4),
+        ] {
+            out.push((format!("m1 {part} {size}"), took));
+        }
+    }
+
+    async fn heap_sample(&mut self, len: usize, size: &str, out: &mut Samples) {
+        self.n += 1;
+        let path = name("/p").append(self.n.to_be_bytes());
+        let bytes = octets(self.n, len);
+        let opts = PutOptions {
+            durable: Some(false),
+            ..PutOptions::default()
+        };
+        let start = Instant::now();
+        self.heap.put(&path, bytes, opts).await.expect("heap put");
+        let got = self.heap.kept(&path).await.expect("heap kept");
+        out.push((format!("heap put+kept {size}"), start.elapsed()));
+        assert!(
+            got.is_some_and(|i| i.bytes.len() == len),
+            "heap holds the value"
+        );
+    }
 }
 
 /// A heap node of `/bench/heap` alone, its namespace `/bench` (root key self-signed, device key
@@ -321,32 +569,34 @@ fn main() {
         .expect("a runtime");
     let load_before = first_line("/proc/loadavg", "");
     let table = rt.block_on(async {
+        let memory = |_: &str| -> Arc<dyn DataStore> { Arc::new(MemoryStore::new()) };
         let fjall = |which: &str| -> Arc<dyn DataStore> {
             Arc::new(BackendStore::open_fjall(scratch.join(which)).expect("a fjall store opens"))
         };
         let mut stores = [
-            (
-                "MemoryStore",
-                Subjects::new(Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new())).await,
-            ),
-            (
-                "BackendStore(fjall)",
-                Subjects::new(fjall("object"), fjall("heap")).await,
-            ),
+            ("MemoryStore", Subjects::new(memory).await),
+            ("BackendStore(fjall)", Subjects::new(fjall).await),
         ];
-        let mut samples = vec![vec![Vec::with_capacity(rounds); OPS.len()]; stores.len()];
+        // Per store, the lines in first-run order with their samples.
+        let mut lines: Vec<Vec<(String, Vec<Duration>)>> = vec![Vec::new(); stores.len()];
+        let mut round = Vec::new();
         for _ in 0..rounds {
-            for ((_, subjects), per_op) in stores.iter_mut().zip(samples.iter_mut()) {
-                for (op, taken) in per_op.iter_mut().enumerate() {
-                    taken.push(subjects.sample(op).await);
+            for ((_, subjects), per_line) in stores.iter_mut().zip(lines.iter_mut()) {
+                round.clear();
+                subjects.round(&mut round).await;
+                for (label, took) in round.drain(..) {
+                    match per_line.iter_mut().find(|(l, _)| *l == label) {
+                        Some((_, v)) => v.push(took),
+                        None => per_line.push((label, vec![took])),
+                    }
                 }
             }
         }
         let mut table = Vec::new();
-        for ((store, _), per_op) in stores.iter().zip(&mut samples) {
-            for (label, v) in OPS.iter().zip(per_op.iter_mut()) {
+        for ((store, _), per_line) in stores.iter().zip(&mut lines) {
+            for (label, v) in per_line.iter_mut() {
                 v.sort();
-                table.push((*store, *label, quantile(v, 0.5), quantile(v, 0.99)));
+                table.push((*store, label.clone(), quantile(v, 0.5), quantile(v, 0.99)));
             }
         }
         table

@@ -63,9 +63,11 @@ mod new_channels;
 pub mod new_invite;
 mod new_objects;
 mod new_pair;
+mod new_policy;
 pub mod new_reference;
 pub mod objects;
 pub mod pair;
+pub mod policy;
 pub mod provider;
 pub mod report;
 pub mod runner;
@@ -84,6 +86,7 @@ pub use pair::{
     CodeDerived, CodeInput, CodeRead, CodeRole, PairHeld, PairNamespace, PairRead, PairRecords,
     PairRelay, Redeemed,
 };
+pub use policy::{Admission, Edit, HeadsRead, Judged, MembersRead, Policy, Write};
 pub use provider::{Certs, DeviceSpec, Grants, Image, NodeRole, Provider, Tally};
 pub use report::{CaseResult, Cost, NetworkReport, Report, Status};
 pub use runner::{Network, differences, run_all, run_case, run_only};

@@ -141,6 +141,7 @@ mod f1_folder_members;
 mod fng1_versions_by_full_name;
 mod fng2_chunks_by_digest;
 mod fng4_forget_and_fetch_again;
+mod fng5_unjudged_relay_judged_reader;
 mod frame_tap;
 mod h10_holder_serves_others;
 mod h1_large_photo;
@@ -185,6 +186,9 @@ mod l1_lazy_history;
 mod m1_puts_one_act;
 mod n1_named_by_key;
 mod n2_members_read_each_other;
+mod ndf_2_two_heads_one_winner;
+mod ndf_6_members_and_withdrawal;
+mod ndf_7_third_member_through_collection;
 mod o1_cut_recheck;
 mod o2_readmit;
 mod o3_many_writers;
@@ -204,6 +208,26 @@ mod ob9_batch_all_or_none;
 mod ob_kit;
 mod p1_put_never_waits;
 mod pair_kit;
+mod po10_stated_gap;
+mod po12_invalid_child_hides_nothing;
+mod po13_owner_key_revoked_ratify;
+mod po14_forged_hint;
+mod po15_readmit_not_retroactive;
+mod po16_removed_fresh_lane;
+mod po17_abandoned_reservation;
+mod po18_deep_proof_budget;
+mod po19_self_made_policy;
+mod po1_removed_offline;
+mod po20_writer_signs_policy;
+mod po2_stolen_phone;
+mod po3_concurrent_removals;
+mod po4_three_heads_all_orders;
+mod po5_expired_key_old_versions;
+mod po6_unheld_policy_unproven;
+mod po7_other_bytes_at_tip;
+mod po8_readmit_from;
+mod po9_sibling_fork_all_orders;
+mod po_kit;
 mod q10_forgotten_pieces;
 mod q1_equivocation_evidence;
 mod q2_chain_tip;
@@ -340,4 +364,27 @@ pub const CASES: &[Case] = &[
     fng1_versions_by_full_name::CASE,
     fng2_chunks_by_digest::CASE,
     fng4_forget_and_fetch_again::CASE,
+    po1_removed_offline::CASE,
+    po2_stolen_phone::CASE,
+    po3_concurrent_removals::CASE,
+    po4_three_heads_all_orders::CASE,
+    po5_expired_key_old_versions::CASE,
+    po6_unheld_policy_unproven::CASE,
+    po7_other_bytes_at_tip::CASE,
+    po8_readmit_from::CASE,
+    po9_sibling_fork_all_orders::CASE,
+    po10_stated_gap::CASE,
+    po12_invalid_child_hides_nothing::CASE,
+    po13_owner_key_revoked_ratify::CASE,
+    po14_forged_hint::CASE,
+    po15_readmit_not_retroactive::CASE,
+    po16_removed_fresh_lane::CASE,
+    po17_abandoned_reservation::CASE,
+    po18_deep_proof_budget::CASE,
+    po19_self_made_policy::CASE,
+    po20_writer_signs_policy::CASE,
+    fng5_unjudged_relay_judged_reader::CASE,
+    ndf_2_two_heads_one_winner::CASE,
+    ndf_6_members_and_withdrawal::CASE,
+    ndf_7_third_member_through_collection::CASE,
 ];

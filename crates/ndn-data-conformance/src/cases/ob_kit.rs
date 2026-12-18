@@ -18,6 +18,7 @@ use crate::world::World;
 /// `OBJECT`, the Content of every version.
 pub(super) const OBJECT: u64 = 0x0865;
 const O_KIND: u64 = 0x0867;
+const O_PARENT: u64 = 0x0869;
 const O_POLICY: u64 = 0x086B;
 const O_WSEQ: u64 = 0x086D;
 const O_WPREV: u64 = 0x086F;
@@ -300,15 +301,38 @@ pub(super) fn object(
     seq: u64,
     inline: &[u8],
 ) -> Bytes {
+    signed_object([0; 32], kind, &[], policy, lane, seq, None, inline)
+}
+
+/// An `OBJECT` with an inline value, encoded by hand, its fields in type order: `O_KIND`,
+/// `O_PARENT` for each of `parents`, `O_POLICY` when given, `O_WSEQ` (`signer` ‖ `lane` ‖
+/// `seq`), `O_WPREV` when given, `O_INLINE`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn signed_object(
+    signer: [u8; 32],
+    kind: u64,
+    parents: &[Name],
+    policy: Option<&Name>,
+    lane: u16,
+    seq: u64,
+    wprev: Option<&Name>,
+    inline: &[u8],
+) -> Bytes {
     let mut body = BytesMut::new();
     body.put_slice(&tlv(O_KIND, &nni(kind)));
+    for p in parents {
+        body.put_slice(&tlv(O_PARENT, &name_value(p)));
+    }
     if let Some(p) = policy {
         body.put_slice(&tlv(O_POLICY, &name_value(p)));
     }
-    let mut ws = vec![0u8; 32];
+    let mut ws = signer.to_vec();
     ws.extend_from_slice(&lane.to_be_bytes());
     ws.extend_from_slice(&seq.to_be_bytes());
     body.put_slice(&tlv(O_WSEQ, &ws));
+    if let Some(w) = wprev {
+        body.put_slice(&tlv(O_WPREV, &name_value(w)));
+    }
     body.put_slice(&tlv(O_INLINE, inline));
     tlv(OBJECT, &body)
 }

@@ -69,6 +69,9 @@ pub struct Plan {
     faults: Option<Faults>,
     /// No device runs the heap data layer ([`Plan::objects_only`]).
     objects_only: bool,
+    /// Every person's trust context lets its admin and member device keys write under the person
+    /// ([`Plan::policies`]).
+    person_writes: bool,
 }
 
 impl Plan {
@@ -145,6 +148,18 @@ impl Plan {
     /// `ndn-object` alone ([`World::objects`]), so no heap sync crosses the links it observes.
     pub fn objects_only(&mut self) {
         self.objects_only = true;
+    }
+
+    /// The devices run no heap data layer ([`objects_only`](Self::objects_only)) and each
+    /// person's trust context is the one a policy device writes under (SHAPES-R47 rule P): the
+    /// person's key signs anything under the person, certificates included, and the keys of its
+    /// `admin` and `member` devices write anything under it; no role's data needs a cut once its
+    /// certificate lapsed. The person's first planned device is its root device: the context
+    /// gives its key `KeyRole::ROOT_DEVICE`, as `ndn-fwd init` does. Plan the devices with a
+    /// role ([`member`](Self::member)).
+    pub fn policies(&mut self) {
+        self.objects_only = true;
+        self.person_writes = true;
     }
 
     /// Add `device` of the self-certifying person whose root key is the Ed25519 secret
@@ -250,6 +265,7 @@ impl Net {
                 // The hub is node 0; devices follow in plan order.
                 node: NodeId(i + 1),
                 stranger: plan.strangers,
+                person_writes: plan.person_writes,
                 genesis: p.genesis,
                 link_grants: p.link_grants,
             };
@@ -856,6 +872,27 @@ impl World {
             .map_err(|e| Failure::new(format!("revoke failed: {e:#}")))
     }
 
+    /// `by`, holding the namespace's authority, revokes `device`'s key with a cut listing exactly
+    /// `exact` (see [`Provider::revoke_listing`]), and the new trust-context version reaches
+    /// every node.
+    pub async fn revoke_listing(
+        &self,
+        by: Dev,
+        device: Dev,
+        exact: &[Name],
+    ) -> Result<(), Failure> {
+        self.provider
+            .revoke_listing(
+                &self.net.fabric,
+                self.net.spec(by),
+                self.net.spec(device),
+                exact,
+            )
+            .await
+            .map_err(|e| Failure::new(format!("revoke failed: {e:#}")))?;
+        self.spread_all().await
+    }
+
     /// The newest trust-context versions reach `d`'s node (see [`Provider::spread`]).
     pub async fn spread(&self, d: Dev) -> Result<(), Failure> {
         self.spread_to(self.net.spec(d).node).await
@@ -1418,6 +1455,15 @@ impl World {
             .objects(&self.net.fabric, self.net.spec(d))
             .await
             .map_err(|e| Failure::new(format!("no objects on device {}: {e:#}", d.0)))
+    }
+
+    /// `d`'s writer authority (`ndn-policy` over its own `ndn-object` store on its node, serving
+    /// its person's name), started at the first ask and the same handle after.
+    pub async fn policy(&self, d: Dev) -> Result<Arc<dyn crate::policy::Policy>, Failure> {
+        self.provider
+            .policy(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no writer authority on device {}: {e:#}", d.0)))
     }
 
     /// Let `d` of virtual time pass.

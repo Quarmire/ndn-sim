@@ -33,6 +33,11 @@ pub struct DeviceSpec {
     /// A stranger to every other person: its node holds its own person's trust context and
     /// certificates only, until an introduction adopts another's.
     pub stranger: bool,
+    /// Its person's trust context lets the person's `admin` and `member` device keys write
+    /// anything under the person (SHAPES-R47 rule P; [`Plan::policies`](crate::world::Plan)),
+    /// with no role's data needing a cut; otherwise it is the hierarchical one `ndn-fwd init`
+    /// made before the person schema.
+    pub person_writes: bool,
     /// For a self-certifying person (`/user/<hash>`), the Ed25519 secret of its genesis root:
     /// the key `person` is named from (ndn-cert's `GenesisKey`), which signs version 1 of its
     /// trust context. `None` for a person named otherwise.
@@ -194,6 +199,22 @@ pub trait Provider: Send + Sync {
         device: &DeviceSpec,
         lost: Timestamp,
     ) -> anyhow::Result<Vec<Name>>;
+
+    /// `by`, holding its namespace's authority, revokes `device`'s key with a cut that lists
+    /// exactly `exact` (full names) and nothing else — the policy owner's revoke flow publishes
+    /// its checkpoints' names so (SHAPES-DATA-CORE §13.3 D3.9 step 4) — and `by`'s node adopts
+    /// the new version; others when [`spread`](Self::spread) reaches them. A provider without
+    /// signed context versions says so.
+    async fn revoke_listing(
+        &self,
+        fabric: &Fabric,
+        by: &DeviceSpec,
+        device: &DeviceSpec,
+        exact: &[Name],
+    ) -> anyhow::Result<()> {
+        let _ = (fabric, by, exact);
+        anyhow::bail!("this provider cannot revoke {}'s key", device.name())
+    }
 
     /// `node` follows its namespaces' trust contexts to the newest version each has signed (each
     /// version checked against the one it holds: signed by one of its anchors, newer) and
@@ -593,6 +614,19 @@ pub trait Provider: Send + Sync {
     ) -> anyhow::Result<Arc<dyn crate::objects::Objects>> {
         let _ = fabric;
         anyhow::bail!("this provider has no objects on {}", device.name())
+    }
+
+    /// `device`'s writer authority: `ndn-policy` over its own `ndn-object` store on its node,
+    /// signing with the device's key as its person and authenticating through its node's
+    /// validator. Started once; asked again it answers the same handle. A provider without it
+    /// ([`Feature::Policy`]) says so.
+    async fn policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::policy::Policy>> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no writer authority on {}", device.name())
     }
 
     /// The codec of the records that cross an attach link (`ndn-rs` docs/specs/heap.md §16): it

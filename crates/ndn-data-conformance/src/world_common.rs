@@ -44,8 +44,8 @@ use ndn_packet::encode::InterestBuilder;
 use ndn_security::cert_name::{DEFAULT_ISSUER, new_cert_name};
 use ndn_security::self_certifying::Genesis;
 use ndn_security::{
-    Certificate, RevocationCut, ScopedContext, SecurityManager, SignedTrustContext, Signer,
-    encode_cert_data,
+    Certificate, KeyRole, RevocationCut, SchemaRule, ScopedContext, SecurityManager,
+    SignedTrustContext, Signer, TrustSchema, encode_cert_data,
 };
 use ndn_sim::{Fabric, NodeId};
 use tokio_util::sync::CancellationToken;
@@ -142,6 +142,22 @@ pub(crate) type Route = Arc<dyn Fn(&Name) + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct Common {
     case: Mutex<Case>,
+}
+
+/// The schema of a person whose devices write under the person (SHAPES-R47 rule P, as
+/// `ndn-policy`'s own tests state it): the person's key signs anything under the person,
+/// certificates included, and the keys of its `admin` and `member` devices write anything
+/// under it.
+fn person_writes_schema() -> anyhow::Result<TrustSchema> {
+    let mut s = TrustSchema::new();
+    for rule in [
+        "/<p>/<**r> => /<p>/KEY/<k>",
+        "/<p>/<**r> => /<p>/admin/<d>/KEY/<k>",
+        "/<p>/<**r> => /<p>/member/<d>/KEY/<k>",
+    ] {
+        s.add_rule(SchemaRule::parse(rule).map_err(|e| anyhow::anyhow!("{rule}: {e:?}"))?);
+    }
+    Ok(s)
 }
 
 /// Each device's one key: `<device>/KEY/1`.
@@ -555,11 +571,29 @@ impl Common {
         let mut contexts: Vec<Arc<SignedTrustContext>> = Vec::with_capacity(anchors.len());
         for (person, (root, anchor)) in &anchors {
             let genesis = geneses.get(person);
-            let ctx = ndn_cert::Role::DATA_REQUIRES_CUT.into_iter().fold(
-                SignedTrustContext::hierarchical(person.clone())
-                    .with_version(if genesis.is_some() { 2 } else { 1 }),
-                |ctx, role| ctx.with_data_requires_cut(role.as_str()),
-            );
+            let version = if genesis.is_some() { 2 } else { 1 };
+            let writes = devices
+                .iter()
+                .any(|d| d.person == *person && d.person_writes);
+            let ctx = if writes {
+                // As `ndn-fwd init` makes it: the person's first device is its root device.
+                let root_device = certs
+                    .iter()
+                    .find(|(p, _)| p == person)
+                    .map(|(_, c)| c.key_name().clone())
+                    .with_context(|| format!("{person} has no device"))?;
+                let ctx = SignedTrustContext::hierarchical(person.clone())
+                    .with_version(version)
+                    .schema_authoritative()
+                    .with_key_role(KeyRole::ROOT_DEVICE, root_device);
+                ctx.set_schema(person_writes_schema()?);
+                ctx
+            } else {
+                ndn_cert::Role::DATA_REQUIRES_CUT.into_iter().fold(
+                    SignedTrustContext::hierarchical(person.clone()).with_version(version),
+                    |ctx, role| ctx.with_data_requires_cut(role.as_str()),
+                )
+            };
             anyhow::ensure!(
                 ctx.add_anchor(anchor.clone()),
                 "{person}'s namespace key is not valid now"
@@ -839,6 +873,42 @@ impl Common {
         self.sign_revocations(fabric, by, vec![(key, proposal)])
             .await?;
         Ok(left_out)
+    }
+
+    /// `by`, holding its namespace's authority, revokes `device`'s key with a cut listing exactly
+    /// `exact` (full names), and its node adopts the new version.
+    pub(crate) async fn revoke_listing(
+        &self,
+        fabric: &Fabric,
+        by: &DeviceSpec,
+        device: &DeviceSpec,
+        exact: &[Name],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            by.person == device.person,
+            "{} cannot revoke {}: only its namespace's authority revokes a device",
+            by.name(),
+            device.name()
+        );
+        let key = device_key(&device.name());
+        let public: [u8; 32] = self
+            .public_key_of(&device.name())?
+            .as_slice()
+            .try_into()
+            .context("an Ed25519 key")?;
+        let mut cut = RevocationCut::new(key.clone());
+        cut.set_key_digest(ndn_security::public_key_digest(&public));
+        for full in exact {
+            cut.readmit(full.clone())
+                .map_err(|e| anyhow::anyhow!("{full} cannot be listed: {e}"))?;
+        }
+        let proposal = Proposed {
+            cut,
+            manifest: Vec::new(),
+            left_out: Vec::new(),
+        };
+        self.sign_revocations(fabric, by, vec![(key, proposal)])
+            .await
     }
 
     /// `by`, holding its namespace's authority, re-admits exactly the packet `full`, which `key`

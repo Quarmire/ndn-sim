@@ -140,6 +140,9 @@ struct Own {
     listening: Listening,
     /// Each device's objects (`ndn-object`), started at the first ask ([`Provider::objects`]).
     objects: BTreeMap<NodeId, Arc<crate::new_objects::NewObjects>>,
+    /// Each device's writer authority (`ndn-policy`), started at the first ask
+    /// ([`Provider::policy`]).
+    policies: BTreeMap<NodeId, Arc<crate::new_policy::NewPolicy>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -1178,6 +1181,7 @@ impl Provider for NewReference {
                 | Feature::AttachRecords
                 | Feature::PairRecords
                 | Feature::Objects
+                | Feature::Policy
         )
     }
 
@@ -1284,6 +1288,16 @@ impl Provider for NewReference {
         lost: Timestamp,
     ) -> anyhow::Result<Vec<Name>> {
         self.common.revoke(fabric, self, by, device, lost.0).await
+    }
+
+    async fn revoke_listing(
+        &self,
+        fabric: &Fabric,
+        by: &DeviceSpec,
+        device: &DeviceSpec,
+        exact: &[Name],
+    ) -> anyhow::Result<()> {
+        self.common.revoke_listing(fabric, by, device, exact).await
     }
 
     async fn spread(&self, fabric: &Fabric, node: NodeId) -> anyhow::Result<()> {
@@ -1664,6 +1678,33 @@ impl Provider for NewReference {
         let mut own = self.own.lock().expect("the provider's lock");
         let objects = own.objects.entry(device.node).or_insert(started);
         Ok(Arc::clone(objects) as Arc<dyn crate::objects::Objects>)
+    }
+
+    async fn policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::policy::Policy>> {
+        let held = self
+            .own
+            .lock()
+            .expect("the provider's lock")
+            .policies
+            .get(&device.node)
+            .cloned();
+        if let Some(policy) = held {
+            return Ok(policy);
+        }
+        let started = crate::new_policy::NewPolicy::attach(
+            fabric,
+            device,
+            self.signer(device)?,
+            self.common.persons(),
+        )
+        .await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        let policy = own.policies.entry(device.node).or_insert(started);
+        Ok(Arc::clone(policy) as Arc<dyn crate::policy::Policy>)
     }
 
     fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {

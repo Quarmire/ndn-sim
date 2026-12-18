@@ -92,6 +92,10 @@ pub enum Feature {
     /// signed `OBJECT` versions put, admitted, fetched by exact name and valued piece by piece,
     /// forgotten locally, surviving a kill (`Provider::objects`). Slice 9, as `Crash`.
     Objects,
+    /// `ndn-policy` (refounding stage 3, SHAPES-DATA-CORE §13.3): a policy's versions under one
+    /// owner, writers and sticky removals, cuts, revocation sources, verdicts and the heads of an
+    /// object, every version admitted through it (`Provider::policy`). Slice 9, as `Objects`.
+    Policy,
 }
 
 impl Feature {
@@ -119,7 +123,8 @@ impl Feature {
             | Feature::Chain
             | Feature::AttachRecords
             | Feature::PairRecords
-            | Feature::Objects => 9,
+            | Feature::Objects
+            | Feature::Policy => 9,
         }
     }
 
@@ -152,6 +157,7 @@ impl Feature {
             Feature::AttachRecords => "attach records",
             Feature::PairRecords => "pairing records",
             Feature::Objects => "objects",
+            Feature::Policy => "writer authority",
         }
     }
 }

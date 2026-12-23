@@ -39,6 +39,8 @@ ndn-signer  = { workspace = true }
 ndn-refusal = { workspace = true }
 # The writer authority: policies, per-version validity, heads (stage 3 cases, `store_cost`).
 ndn-policy  = { workspace = true }
+# Access per reader person, sealing and hold proofs (stage 4 cases, `new_access`).
+ndn-access  = { workspace = true }
 # A device's objects warn when serving its name ends (`new_objects`).
 tracing     = { workspace = true }
 # A device's served object prefixes run with the multicast strategy (`new_objects`).

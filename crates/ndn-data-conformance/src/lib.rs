@@ -50,6 +50,7 @@
 //! link meets the profile, seeded per link, so a faulty run is as deterministic as a clean one.
 //! Every case must pass on it (spec `docs/specs/history/data-layer-remainder.md` §18).
 
+pub mod access;
 pub mod attach;
 pub mod case;
 pub mod cases;
@@ -58,6 +59,7 @@ pub mod crash_store;
 pub mod feature;
 pub mod host;
 pub mod invite;
+mod new_access;
 mod new_attach;
 mod new_channels;
 pub mod new_invite;
@@ -75,6 +77,9 @@ pub mod spaces;
 pub mod world;
 pub mod world_common;
 
+pub use access::{
+    Access, ListChange, OpenRead, ReadersRead, Reading, ReissuedRead, SealedWrite, UnwrapRead,
+};
 pub use attach::{AttachRecords, RecordRead};
 pub use case::{Case, CaseFuture, Failure};
 pub use channel::{ChannelEvent, ChannelEvidence, ChannelItems, ChannelTrust, Channels};

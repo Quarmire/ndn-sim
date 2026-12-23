@@ -96,6 +96,11 @@ pub enum Feature {
     /// owner, writers and sticky removals, cuts, revocation sources, verdicts and the heads of an
     /// object, every version admitted through it (`Provider::policy`). Slice 9, as `Objects`.
     Policy,
+    /// `ndn-access` (refounding stage 4, SHAPES-DATA-CORE §13.4): access lists per reader
+    /// person, sealed values opened through the device's key opener, the owner's re-key steps
+    /// and hold proofs, over the device's writer authority (`Provider::access`). Slice 9, as
+    /// `Policy`.
+    Access,
 }
 
 impl Feature {
@@ -124,7 +129,8 @@ impl Feature {
             | Feature::AttachRecords
             | Feature::PairRecords
             | Feature::Objects
-            | Feature::Policy => 9,
+            | Feature::Policy
+            | Feature::Access => 9,
         }
     }
 
@@ -158,6 +164,7 @@ impl Feature {
             Feature::PairRecords => "pairing records",
             Feature::Objects => "objects",
             Feature::Policy => "writer authority",
+            Feature::Access => "access per reader",
         }
     }
 }

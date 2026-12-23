@@ -75,6 +75,8 @@ pub struct Plan {
     /// Every person's trust context lets its admin and member device keys write under the person
     /// ([`Plan::policies`]).
     person_writes: bool,
+    /// Every person has a code-3 key its context lists ([`Plan::access`]).
+    person_enc: bool,
 }
 
 impl Plan {
@@ -171,6 +173,17 @@ impl Plan {
     pub fn policies(&mut self) {
         self.objects_only = true;
         self.person_writes = true;
+    }
+
+    /// As [`policies`](Self::policies), and every person has a code-3 key (SHAPES-DATA-CORE
+    /// §13.1d): its first planned device makes it in its own PIB and certifies it with the
+    /// person's key, the context lists it as `KeyRole::PERSON_ENCRYPTION`, and the person's
+    /// other devices receive it by grant. A revocation then rotates it in the same version, to
+    /// the key [`World::rotate_enc`] made or to one made then. The cases drive
+    /// [`World::access`].
+    pub fn access(&mut self) {
+        self.policies();
+        self.person_enc = true;
     }
 
     /// Add `device` of the self-certifying person whose root key is the Ed25519 secret
@@ -287,6 +300,7 @@ impl Net {
                 node: NodeId(i + 1),
                 stranger: plan.strangers,
                 person_writes: plan.person_writes,
+                person_enc: plan.person_enc,
                 genesis: p.genesis,
                 link_grants: p.link_grants,
                 unheld: p
@@ -1496,6 +1510,25 @@ impl World {
             .policy(&self.net.fabric, self.net.spec(d))
             .await
             .map_err(|e| Failure::new(format!("no writer authority on device {}: {e:#}", d.0)))
+    }
+
+    /// `d`'s access (`ndn-access` over its writer authority and its person keys; the case is
+    /// planned with [`Plan::access`]), started at the first ask and the same handle after.
+    pub async fn access(&self, d: Dev) -> Result<Arc<dyn crate::access::Access>, Failure> {
+        self.provider
+            .access(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no access on device {}: {e:#}", d.0)))
+    }
+
+    /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key `E′` of
+    /// its person (see [`Provider::rotate_enc`]); the next revocation by `by` lists it. Returns
+    /// its Name.
+    pub async fn rotate_enc(&self, by: Dev) -> Result<Name, Failure> {
+        self.provider
+            .rotate_enc(self.net.spec(by))
+            .await
+            .map_err(|e| Failure::new(format!("rotating the person key failed: {e:#}")))
     }
 
     /// Let `d` of virtual time pass.

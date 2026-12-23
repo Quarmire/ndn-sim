@@ -41,11 +41,11 @@ use ndn_namespace::publish::{OwnCertificates, PublishedContexts};
 use ndn_namespace::{ContextStore, StoredContext};
 use ndn_packet::Data;
 use ndn_packet::encode::InterestBuilder;
-use ndn_security::cert_name::{DEFAULT_ISSUER, new_cert_name};
+use ndn_security::cert_name::{DEFAULT_ISSUER, NDNCERT_ISSUER, cert_name, new_cert_name};
 use ndn_security::self_certifying::Genesis;
 use ndn_security::{
-    Certificate, KeyRole, RevocationCut, SchemaRule, ScopedContext, SecurityManager,
-    SignedTrustContext, Signer, TrustSchema, encode_cert_data,
+    Certificate, EncKeys, FilePib, KeyId, KeyRole, PersonEncKey, RevocationCut, SchemaRule,
+    ScopedContext, SecurityManager, SignedTrustContext, Signer, TrustSchema, encode_cert_data,
 };
 use ndn_sim::{Fabric, NodeId};
 use tokio_util::sync::CancellationToken;
@@ -111,6 +111,24 @@ struct Case {
     /// The certificate server of each device of a self-certifying person, serving its own
     /// certificate to the validators that meet its packets after adopting its namespace by name.
     certificates: Vec<Arc<OwnCertificates>>,
+    /// Each person's code-3 key (SHAPES-DATA-CORE §13.1d), for a case planned with them
+    /// ([`DeviceSpec::person_enc`]).
+    enc: BTreeMap<Name, PersonEnc>,
+    /// Each such device's person keys ([`EncKeys`], over its own PIB), by device name.
+    enc_keys: BTreeMap<Name, Arc<EncKeys>>,
+    /// Every code-3 certificate issued, oldest first.
+    enc_certs: Vec<bytes::Bytes>,
+    /// The stores code-3 certificates are handed to as they are issued: each access device's.
+    enc_stores: Vec<Arc<ndn_object::Objects>>,
+    /// The scratch directories of the devices' PIBs, removed with the case.
+    pibs: Vec<tempfile::TempDir>,
+}
+
+/// A person's code-3 key as its root device keeps it: the one its context lists, and the one
+/// RK2 made and certified that no version lists yet.
+struct PersonEnc {
+    current: PersonEncKey,
+    next: Option<PersonEncKey>,
 }
 
 /// A revocation cut a data layer vouches for, as the root flow signs it into the next trust
@@ -203,6 +221,95 @@ async fn issue(
 /// The packet `wire` encodes.
 pub(crate) fn decode_data(wire: &bytes::Bytes) -> anyhow::Result<Data> {
     Data::decode(wire.clone()).map_err(|e| anyhow::anyhow!("an undecodable packet: {e:?}"))
+}
+
+/// A refusal of the person-key store, as an error of the provider's flow.
+fn enc_failed(what: &'static str) -> impl Fn(ndn_refusal::Refused) -> anyhow::Error {
+    move |r| anyhow::anyhow!("{what}: {}", r.why)
+}
+
+/// A device's person keys over a PIB of its own in a scratch directory, kept with the case.
+fn enc_keys_in(pibs: &mut Vec<tempfile::TempDir>) -> anyhow::Result<Arc<EncKeys>> {
+    let dir = tempfile::tempdir().context("a scratch directory for a PIB")?;
+    // Its secrets as owner-only files: a scratch PIB of a simulated device, no keychain.
+    let pib = FilePib::create(dir.path(), None, ndn_security::KeyStore::File)
+        .context("a device's PIB")?;
+    pibs.push(dir);
+    Ok(Arc::new(EncKeys::open(Arc::new(pib))))
+}
+
+/// A new code-3 key of `ns` made on the device holding `keys` (`EncKeys::generate`) and
+/// certified by `issuer`, the namespace's key, as `<key>/NDNCERT/v=<N>` carrying its X25519
+/// SPKI: the key as `resolve` gives it, and its certificate's wire.
+async fn new_enc_key(
+    keys: &EncKeys,
+    ns: &Name,
+    issuer: &dyn Signer,
+) -> anyhow::Result<(PersonEncKey, bytes::Bytes)> {
+    let key = ndn_security::enc_key_name(ns)?;
+    let public = keys
+        .generate(&key)
+        .map_err(enc_failed("generating a person key"))?;
+    let now = host_now_ns();
+    let name = cert_name(&key, NDNCERT_ISSUER, now / 1_000_000);
+    let wire = encode_cert_data(
+        &name,
+        &ndn_security::wrap_x25519(&public),
+        issuer,
+        now,
+        now.saturating_add(VALIDITY_MS * 1_000_000),
+    )
+    .await?;
+    let cert = Certificate::decode(&decode_data(&wire)?)?;
+    Ok((
+        PersonEncKey {
+            key,
+            cert: name,
+            public,
+            id: KeyId::of(&public),
+            not_after_ms: cert.valid_until / 1_000_000,
+        },
+        wire,
+    ))
+}
+
+/// The root device's keys `from` grant `key` to the device `device` whose keys are `to`,
+/// through a delivery key `to` makes, and `to` keeps it (stage 1d's grant).
+fn grant_enc(
+    from: &EncKeys,
+    to: &EncKeys,
+    device: &Name,
+    ns: &Name,
+    key: &PersonEncKey,
+) -> anyhow::Result<()> {
+    let (via, public) = to
+        .make_delivery(device)
+        .map_err(enc_failed("a delivery key"))?;
+    let kid = key
+        .key
+        .components()
+        .last()
+        .cloned()
+        .context("a person key Name ends in its id")?;
+    let mut r = [0u8; 16];
+    r.iter_mut().for_each(|b| *b = fastrand::u8(..));
+    let kw = |k: &'static [u8]| ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(k));
+    let grant_name = ns
+        .clone()
+        .append_component(kw(b"enc"))
+        .append_component(kw(b"grant"))
+        .append_component(kid)
+        .append_component(ndn_packet::NameComponent::generic(
+            bytes::Bytes::copy_from_slice(&r),
+        ));
+    let grant = from
+        .grant(&key.key, &public, &grant_name)
+        .map_err(enc_failed("granting the person key"))?;
+    let wire =
+        ndn_packet::encode::DataBuilder::new(grant_name, &grant.encode()).sign_digest_sha256();
+    to.apply_grant(&decode_data(&wire)?, key, &via)
+        .map_err(enc_failed("applying the grant"))?;
+    Ok(())
 }
 
 /// What a self-certifying person's device holds of its namespace's trust context when its
@@ -583,10 +690,37 @@ impl Common {
                     .find(|(p, _)| p == person)
                     .map(|(_, c)| c.key_name().clone())
                     .with_context(|| format!("{person} has no device"))?;
-                let ctx = SignedTrustContext::hierarchical(person.clone())
+                let mut ctx = SignedTrustContext::hierarchical(person.clone())
                     .with_version(version)
                     .schema_authoritative()
                     .with_key_role(KeyRole::ROOT_DEVICE, root_device);
+                // A person planned with a code-3 key (stage 1d): its root device makes and
+                // certifies it, the context lists it, and it is granted to the other devices.
+                let enc_devices: Vec<Name> = devices
+                    .iter()
+                    .filter(|d| d.person == *person && d.person_enc)
+                    .map(DeviceSpec::name)
+                    .collect();
+                if let Some((first, rest)) = enc_devices.split_first() {
+                    for d in &enc_devices {
+                        let keys = enc_keys_in(&mut case.pibs)?;
+                        case.enc_keys.insert(d.clone(), keys);
+                    }
+                    let made = &case.enc_keys[first];
+                    let (key, wire) = new_enc_key(made, person, root.as_ref()).await?;
+                    for d in rest {
+                        grant_enc(made, &case.enc_keys[d], d, person, &key)?;
+                    }
+                    ctx = ctx.with_key_role(KeyRole::PERSON_ENCRYPTION, key.key.clone());
+                    case.enc_certs.push(wire);
+                    case.enc.insert(
+                        person.clone(),
+                        PersonEnc {
+                            current: key,
+                            next: None,
+                        },
+                    );
+                }
                 ctx.set_schema(person_writes_schema(person)?);
                 ctx
             } else {
@@ -843,7 +977,11 @@ impl Common {
         let (root, held) = self.authority(&by.person)?;
         let (keys, proposals): (Vec<Name>, Vec<Proposed>) = revoked.into_iter().unzip();
         let cuts: Vec<_> = proposals.iter().map(|p| p.cut.clone()).collect();
-        let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, &keys, &cuts, None)
+        // A person with a code-3 key rotates it in the version that revokes a device (stage
+        // 1d rule 5): to the key RK2 made, or to one made now.
+        let rotation = self.enc_rotation(by).await?;
+        let enc = rotation.as_ref().map(|(r, _)| r);
+        let bump = ndn_cert::bump_context_revoking(root.as_ref(), &held, &keys, &cuts, enc)
             .await?
             .with_context(|| format!("{keys:?} are revoked already; nothing to sign"))?;
         let version = bump.context.version();
@@ -857,7 +995,146 @@ impl Common {
             .manifests
             .push((version, manifests));
         self.publish(&by.person, [bump.data]);
-        self.spread(fabric, by.node).await
+        self.spread(fabric, by.node).await?;
+        if let Some((_, new)) = rotation {
+            self.grant_rotated(by, &keys, new)?;
+        }
+        Ok(())
+    }
+
+    /// The code-3 rotation the next version of `by`'s namespace carries, if its person has a
+    /// code-3 key: to the key [`rotate_enc`](Self::rotate_enc) made, else one made now, revoking
+    /// the listed one.
+    async fn enc_rotation(
+        &self,
+        by: &DeviceSpec,
+    ) -> anyhow::Result<Option<(ndn_cert::EncRotation, PersonEncKey)>> {
+        let (pending, next_version) = {
+            let case = self.case.lock().expect("the provider's lock");
+            let Some(enc) = case.enc.get(&by.person) else {
+                return Ok(None);
+            };
+            let versions = case.namespaces[&by.person].versions.len() as u64;
+            (enc.next.clone(), versions + 1)
+        };
+        let new = match pending {
+            Some(k) => k,
+            None => self.rotate_enc(by).await?,
+        };
+        let case = self.case.lock().expect("the provider's lock");
+        let current = case.enc[&by.person].current.key.clone();
+        let kw =
+            |k: &'static [u8]| ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(k));
+        let grant_set = by
+            .person
+            .clone()
+            .append_component(kw(b"enc"))
+            .append_component(kw(b"grant"))
+            .append_component(
+                new.key
+                    .components()
+                    .last()
+                    .cloned()
+                    .context("a person key Name ends in its id")?,
+            )
+            .append_component(kw(b"set"))
+            .append_component(ndn_packet::NameComponent::version(next_version));
+        Ok(Some((
+            ndn_cert::EncRotation {
+                new_key: new.key.clone(),
+                retire: Some(current),
+                revoke: true,
+                grant_set,
+            },
+            new,
+        )))
+    }
+
+    /// After the version listing `new`: the root device grants it to every other device of its
+    /// person whose key `revoked` does not name, and it is the person's current key.
+    fn grant_rotated(
+        &self,
+        by: &DeviceSpec,
+        revoked: &[Name],
+        new: PersonEncKey,
+    ) -> anyhow::Result<()> {
+        let mut case = self.case.lock().expect("the provider's lock");
+        let from = case
+            .enc_keys
+            .get(&by.name())
+            .cloned()
+            .with_context(|| format!("{} holds no person keys", by.name()))?;
+        let gone: Vec<Name> = revoked.iter().filter_map(|k| key_device(k).ok()).collect();
+        for (device, keys) in &case.enc_keys {
+            let of_person = device.has_prefix(&by.person) && *device != by.name();
+            if of_person && !gone.contains(device) {
+                grant_enc(&from, keys, device, &by.person, &new)?;
+            }
+        }
+        let enc = case.enc.get_mut(&by.person).expect("rotated above");
+        enc.current = new;
+        enc.next = None;
+        Ok(())
+    }
+
+    /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key of its
+    /// person, which no version lists yet; its certificate is handed to every access device's
+    /// store. The next version revoking a device lists it.
+    pub(crate) async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<PersonEncKey> {
+        let (keys, root) = {
+            let case = self.case.lock().expect("the provider's lock");
+            let keys = case
+                .enc_keys
+                .get(&by.name())
+                .cloned()
+                .with_context(|| format!("{} holds no person keys", by.name()))?;
+            let root = Arc::clone(
+                &case
+                    .namespaces
+                    .get(&by.person)
+                    .with_context(|| format!("{} is no namespace of this case", by.person))?
+                    .root,
+            );
+            (keys, root)
+        };
+        let (key, wire) = new_enc_key(&keys, &by.person, root.as_ref()).await?;
+        let mut case = self.case.lock().expect("the provider's lock");
+        for objects in &case.enc_stores {
+            objects
+                .store()
+                .insert(wire.clone())
+                .map_err(enc_failed("storing a code-3 certificate"))?;
+        }
+        case.enc_certs.push(wire);
+        case.enc
+            .get_mut(&by.person)
+            .with_context(|| format!("{} has no code-3 key", by.person))?
+            .next = Some(key.clone());
+        Ok(key)
+    }
+
+    /// `device`'s person keys, if it was planned with them.
+    pub(crate) fn enc_keys(&self, device: &Name) -> Option<Arc<EncKeys>> {
+        self.case
+            .lock()
+            .expect("the provider's lock")
+            .enc_keys
+            .get(device)
+            .cloned()
+    }
+
+    /// `objects` (an access device's store) holds every code-3 certificate issued, and each
+    /// issued later.
+    pub(crate) fn hold_enc_certs(&self, objects: Arc<ndn_object::Objects>) -> anyhow::Result<()> {
+        let mut case = self.case.lock().expect("the provider's lock");
+        for wire in &case.enc_certs {
+            objects
+                .store()
+                .insert(wire.clone())
+                .map_err(enc_failed("storing a code-3 certificate"))?;
+        }
+        case.enc_stores.push(objects);
+        Ok(())
     }
 
     /// `by`, the root of `device`'s namespace, revokes `device`'s key with the cut its layer

@@ -86,6 +86,21 @@
 
 use crate::case::Case;
 
+mod ac10_relabelled_key_packet;
+mod ac11_same_readers_new_key;
+mod ac12_reader_revokes_a_device;
+mod ac13_owner_rekeys_on_revocation;
+mod ac14_agree_opens_no_key_packet;
+mod ac1_no_reader_opens_nothing;
+mod ac2_removed_reader;
+mod ac3_relay_opens_nothing;
+mod ac4_thousand_sealed_one_list;
+mod ac5_new_device_by_grant;
+mod ac6_moved_ciphertext;
+mod ac7_history_for_a_new_reader;
+mod ac8_who_serves_key_packets;
+mod ac9_tags_link_nothing;
+mod ac_kit;
 mod attach_kit;
 mod c01_offline_notes;
 mod c02_removed_offline;
@@ -141,6 +156,7 @@ mod f1_folder_members;
 mod fng1_versions_by_full_name;
 mod fng2_chunks_by_digest;
 mod fng4_forget_and_fetch_again;
+mod fng4r_forget_races_fetch;
 mod fng5_unjudged_relay_judged_reader;
 mod frame_tap;
 mod h10_holder_serves_others;
@@ -195,6 +211,9 @@ mod o3_many_writers;
 mod o4_sustained_writes;
 mod o5_lossy_sealed_folder;
 mod ob10_forgotten_not_served;
+mod ob11_lowest_ranked_keeps;
+mod ob12_forged_answers_forget_nothing;
+mod ob13_heads_forgets_values_only;
 mod ob1_any_data_by_name;
 mod ob2_equivocation_evidence;
 mod ob3_bad_digest_refused;
@@ -209,6 +228,7 @@ mod ob_kit;
 mod p1_put_never_waits;
 mod pair_kit;
 mod po10_stated_gap;
+mod po11_cut_tip_values_forgotten;
 mod po12_invalid_child_hides_nothing;
 mod po13_owner_key_revoked_ratify;
 mod po14_forged_hint;
@@ -387,4 +407,23 @@ pub const CASES: &[Case] = &[
     ndf_2_two_heads_one_winner::CASE,
     ndf_6_members_and_withdrawal::CASE,
     ndf_7_third_member_through_collection::CASE,
+    ac1_no_reader_opens_nothing::CASE,
+    ac2_removed_reader::CASE,
+    ac3_relay_opens_nothing::CASE,
+    ac4_thousand_sealed_one_list::CASE,
+    ac5_new_device_by_grant::CASE,
+    ac6_moved_ciphertext::CASE,
+    ac7_history_for_a_new_reader::CASE,
+    ac8_who_serves_key_packets::CASE,
+    ac9_tags_link_nothing::CASE,
+    ac10_relabelled_key_packet::CASE,
+    ac11_same_readers_new_key::CASE,
+    ac12_reader_revokes_a_device::CASE,
+    ac13_owner_rekeys_on_revocation::CASE,
+    ac14_agree_opens_no_key_packet::CASE,
+    ob11_lowest_ranked_keeps::CASE,
+    ob12_forged_answers_forget_nothing::CASE,
+    ob13_heads_forgets_values_only::CASE,
+    po11_cut_tip_values_forgotten::CASE,
+    fng4r_forget_races_fetch::CASE,
 ];

@@ -143,6 +143,8 @@ struct Own {
     /// Each device's writer authority (`ndn-policy`), started at the first ask
     /// ([`Provider::policy`]).
     policies: BTreeMap<NodeId, Arc<crate::new_policy::NewPolicy>>,
+    /// Each device's access (`ndn-access`), started at the first ask ([`Provider::access`]).
+    accesses: BTreeMap<NodeId, Arc<crate::new_access::NewAccess>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -150,6 +152,37 @@ struct Own {
 pub struct NewReference {
     common: Common,
     own: Mutex<Own>,
+}
+
+impl NewReference {
+    /// `device`'s writer authority, started at the first ask and the same handle after.
+    async fn started_policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<crate::new_policy::NewPolicy>> {
+        let held = self
+            .own
+            .lock()
+            .expect("the provider's lock")
+            .policies
+            .get(&device.node)
+            .cloned();
+        if let Some(policy) = held {
+            return Ok(policy);
+        }
+        let started = crate::new_policy::NewPolicy::attach(
+            fabric,
+            device,
+            self.signer(device)?,
+            self.common.persons(),
+        )
+        .await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        Ok(Arc::clone(
+            own.policies.entry(device.node).or_insert(started),
+        ))
+    }
 }
 
 /// What a host does so that persons a space lists can be judged: adopt their namespaces for the
@@ -1182,6 +1215,7 @@ impl Provider for NewReference {
                 | Feature::PairRecords
                 | Feature::Objects
                 | Feature::Policy
+                | Feature::Access
         )
     }
 
@@ -1685,26 +1719,46 @@ impl Provider for NewReference {
         fabric: &Fabric,
         device: &DeviceSpec,
     ) -> anyhow::Result<Arc<dyn crate::policy::Policy>> {
+        Ok(self.started_policy(fabric, device).await? as Arc<dyn crate::policy::Policy>)
+    }
+
+    async fn access(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::access::Access>> {
         let held = self
             .own
             .lock()
             .expect("the provider's lock")
-            .policies
+            .accesses
             .get(&device.node)
             .cloned();
-        if let Some(policy) = held {
-            return Ok(policy);
+        if let Some(access) = held {
+            return Ok(access);
         }
-        let started = crate::new_policy::NewPolicy::attach(
-            fabric,
-            device,
-            self.signer(device)?,
-            self.common.persons(),
+        let enc = self.common.enc_keys(&device.name()).with_context(|| {
+            format!(
+                "{} holds no person keys: plan the case with code-3 keys (Plan::access)",
+                device.name()
+            )
+        })?;
+        let policy = self.started_policy(fabric, device).await?;
+        self.common.hold_enc_certs(Arc::clone(policy.objects()))?;
+        let started = crate::new_access::NewAccess::attach(
+            policy,
+            enc,
+            device.name(),
+            crate::world_common::device_key(&device.name()),
         )
         .await?;
         let mut own = self.own.lock().expect("the provider's lock");
-        let policy = own.policies.entry(device.node).or_insert(started);
-        Ok(Arc::clone(policy) as Arc<dyn crate::policy::Policy>)
+        let access = own.accesses.entry(device.node).or_insert(started);
+        Ok(Arc::clone(access) as Arc<dyn crate::access::Access>)
+    }
+
+    async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<Name> {
+        Ok(self.common.rotate_enc(by).await?.key)
     }
 
     fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {

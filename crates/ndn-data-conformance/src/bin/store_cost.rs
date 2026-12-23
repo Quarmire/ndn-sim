@@ -27,7 +27,16 @@
 //!   - `m1 admit`: `Policy::admit` of the version's stored wire;
 //!   - `m1 judge`: `Policy::judge` of the version (must be `Valid`);
 //!   - `m1 heads`: `Policy::heads` of the version's object (must name it the winner);
-//!   - `m1 value`: `Objects::value`.
+//!   - `m1 value`: `Objects::value`;
+//!   - `m1 plain put+admit+judge+value`: the sum of those four (no `heads`), the plain read
+//!     path the sealed line below is set against.
+//! - `m1 sealed seal+put+admit+open_value` (1 KiB and 64 KiB): `ndn_access::Access::seal`
+//!   of the value under a policy version naming an access list of the owner alone (one key
+//!   packet, the person's code-3 key in a PIB of its own in a scratch directory), then
+//!   `Objects::put` of the sealed draft, `Policy::admit` of its wire and
+//!   `Access::open_value` (which judges the version, reads the value and unwraps the list's
+//!   key packet once). Its parts are lines of their own: `m1 sealed seal`, `put`, `admit`,
+//!   `open_value`.
 //! - `heap put+kept`: `ndn_heap::Heap::put` at a fresh path of a public space,
 //!   `durable: Some(false)` (returns once applied, as `Objects::put` does; no flush), then
 //!   `Heap::kept` of that path. Signing is timed, as heap's put signs.
@@ -36,11 +45,12 @@
 //! in the machine's load meets every operation alike. It prints the median and the 99th
 //! percentile per operation and store, with `/proc/loadavg` before and after and the CPU model.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use ndn_access::{LocalOpener, Opened, Sealed, ValidatorPersonKeys};
 use ndn_app::{AppError, Connection};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
 use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
@@ -50,10 +60,11 @@ use ndn_policy::{
     ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource, Trust,
     ValidatorTrust, Verdict,
 };
+use ndn_security::cert_name::{NDNCERT_ISSUER, cert_name};
 use ndn_security::{
-    CertCache, Certificate, Ed25519Signer, Keyring, MemorySuspectStore, SchemaRule,
-    SecurityManager, SignedTrustContext, Signer, SuspectMarks, SuspectStore, TrustSchema,
-    Validator,
+    CertCache, Certificate, Ed25519Signer, EncKeys, FilePib, KeyRole, KeyStore, Keyring,
+    MemorySuspectStore, SchemaRule, SecurityManager, SignedTrustContext, Signer, SuspectMarks,
+    SuspectStore, TrustSchema, Validator, enc_key_name, encode_cert_data, wrap_x25519,
 };
 use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sync::{BackendStore, DataStore, MemoryStore};
@@ -103,10 +114,15 @@ struct Stage2 {
 /// `/bench` (root key self-signed, the device key certified by it).
 struct Judged {
     objects: Arc<Objects>,
-    policy: Policy,
+    policy: Arc<Policy>,
     p: PolicyId,
     pv: ndn_object::VersionName,
     claim: Claim,
+    /// The person's access over the same objects and policy.
+    access: ndn_access::Access,
+    /// A policy version naming the owner-only access list, and a claim on its stream.
+    spv: ndn_object::VersionName,
+    sclaim: Claim,
 }
 
 /// One store's subjects: each over `DataStore`s of one kind.
@@ -190,11 +206,25 @@ fn certificates(root: &Ed25519Signer, device: &Ed25519Signer) -> (Certificate, C
     (anchor, cert)
 }
 
-async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
+async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path) -> Judged {
     let root = Ed25519Signer::from_seed(&[3; 32], name("/bench/KEY/0"));
     let ed = device_key();
     let own = ed.public_key_bytes();
     let (anchor, cert) = certificates(&root, &ed);
+    let pib = FilePib::create(pib, None, KeyStore::File).expect("the PIB");
+    let enc = Arc::new(EncKeys::open(Arc::new(pib)));
+    let enc_key = enc_key_name(&name("/bench")).expect("the code-3 key Name");
+    let enc_public = enc.generate(&enc_key).expect("the code-3 key is made");
+    let now_ns = now_ms() * 1_000_000;
+    let enc_cert = encode_cert_data(
+        &cert_name(&enc_key, NDNCERT_ISSUER, now_ms()),
+        &wrap_x25519(&enc_public),
+        &root,
+        now_ns,
+        now_ns + 365 * 24 * 3600 * 1_000_000_000,
+    )
+    .await
+    .expect("the code-3 certificate");
     let mut schema = TrustSchema::new();
     for rule in [
         "/<p>/<**r> => /<p>/KEY/<k>",
@@ -204,7 +234,9 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
     }
     let ctx = SignedTrustContext::hierarchical(name("/bench"))
         .with_version(1)
-        .schema_authoritative();
+        .schema_authoritative()
+        .with_key_role(KeyRole::ROOT_DEVICE, ed.key_name().clone())
+        .with_key_role(KeyRole::PERSON_ENCRYPTION, enc_key);
     assert!(ctx.add_anchor(anchor));
     ctx.set_schema(schema);
     let keyring = Arc::new(Keyring::new());
@@ -229,6 +261,9 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
         .attach_suspect_marks(Arc::clone(&marks))
         .expect("the marks attached");
     let store = Store::open(ds).expect("the object store opens");
+    store
+        .insert(enc_cert)
+        .expect("the code-3 certificate is held");
     let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
     let own_key = ed.key_name().clone();
     let objects = Arc::new(
@@ -248,14 +283,20 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
         )),
         Arc::new(ContextRevocations::new(keyring)),
     ];
-    let policy = Policy::open(
-        Arc::clone(&objects),
-        records,
-        Arc::new(ValidatorTrust::new(validator, own_key, now_ms)) as Arc<dyn Trust>,
-        sources,
-    )
-    .await
-    .expect("the policy opens");
+    let policy = Arc::new(
+        Policy::open(
+            Arc::clone(&objects),
+            records,
+            Arc::new(ValidatorTrust::new(
+                Arc::clone(&validator),
+                own_key.clone(),
+                now_ms,
+            )) as Arc<dyn Trust>,
+            sources,
+        )
+        .await
+        .expect("the policy opens"),
+    );
     let oid = Oid {
         root: ObjectRoot::derived(&name("/bench"), b"policy"),
         readable: Vec::new(),
@@ -283,12 +324,63 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>) -> Judged {
         .into_iter()
         .next()
         .expect("the created version");
+    let access = ndn_access::Access::open(
+        Arc::clone(&policy),
+        Arc::clone(&objects),
+        Arc::new(LocalSigner::new(Arc::new(device_key()))) as Arc<dyn PacketSigner>,
+        Arc::new(ValidatorPersonKeys::new(
+            Arc::clone(&validator),
+            Arc::clone(&objects),
+            now_ms,
+        )),
+        Arc::new(LocalOpener::new(
+            Arc::clone(&policy),
+            Arc::clone(&objects),
+            enc,
+            validator,
+            own_key,
+        )),
+    )
+    .expect("the access opens");
+    let soid = Oid {
+        root: ObjectRoot::derived(&name("/bench"), b"sealed policy"),
+        readable: Vec::new(),
+    };
+    let sclaim = ledger
+        .claim(objects.key_digest(), &soid.pid(), [0; 16])
+        .await
+        .expect("the sealed policy's stream is claimed");
+    let sp = policy
+        .create(
+            &sclaim,
+            soid,
+            PolicyBody {
+                scope: vec![Name::root()],
+                ..PolicyBody::default()
+            },
+        )
+        .await
+        .expect("the sealed policy is created");
+    access
+        .create_list(&sp, Vec::new())
+        .await
+        .expect("the owner-only list is created");
+    let spv = policy
+        .policy_heads(&sp)
+        .await
+        .expect("the sealed policy's heads")
+        .into_iter()
+        .next()
+        .expect("the list's policy version");
     Judged {
         objects,
         policy,
         p,
         pv,
         claim,
+        access,
+        spv,
+        sclaim,
     }
 }
 
@@ -306,9 +398,9 @@ fn octets(n: u64, len: usize) -> Bytes {
 type Samples = Vec<(String, Duration)>;
 
 impl Subjects {
-    async fn new(kind: impl Fn(&str) -> Arc<dyn DataStore>) -> Self {
+    async fn new(kind: impl Fn(&str) -> Arc<dyn DataStore>, pib: &Path) -> Self {
         let stage2 = stage2(kind("stage2")).await;
-        let judged = judged(kind("judged"), kind("records")).await;
+        let judged = judged(kind("judged"), kind("records"), pib).await;
         let raw = kind("raw");
         Subjects {
             store: Store::open(raw).expect("the raw store opens"),
@@ -369,6 +461,9 @@ impl Subjects {
         for (len, size) in SIZES {
             self.stage2_sample(len, size, out).await;
             self.m1_sample(len, size, out).await;
+            if len <= 64 * 1024 {
+                self.sealed_sample(len, size, out).await;
+            }
             self.heap_sample(len, size, out).await;
         }
     }
@@ -432,8 +527,58 @@ impl Subjects {
             ("judge", t3 - t2),
             ("heads", t4 - t3),
             ("value", t5 - t4),
+            ("plain put+admit+judge+value", (t3 - t0) + (t5 - t4)),
         ] {
             out.push((format!("m1 {part} {size}"), took));
+        }
+    }
+
+    async fn sealed_sample(&mut self, len: usize, size: &str, out: &mut Samples) {
+        self.n += 1;
+        let plain = octets(self.n, len);
+        let j = &self.judged;
+        let root = j.objects.reserve_sealed_root().expect("a sealed root");
+        let t0 = Instant::now();
+        let value = match j.access.seal(&j.spv, root, &plain).await.expect("seal") {
+            Sealed::Value(v) => v,
+            Sealed::Unproven { want } => panic!("seal wants {want:?}"),
+        };
+        let t1 = Instant::now();
+        let v = j
+            .objects
+            .put(Draft {
+                oid: Some(Oid {
+                    root,
+                    readable: Vec::new(),
+                }),
+                kind: KIND_DATA_MIN,
+                parents: Vec::new(),
+                policy: Some(j.spv.clone()),
+                claim: j.sclaim.clone(),
+                value,
+            })
+            .await
+            .expect("put");
+        let t2 = Instant::now();
+        let wire = j
+            .objects
+            .store()
+            .fetch(v.name())
+            .expect("fetched")
+            .expect("the version is held");
+        j.policy.admit(wire).await.expect("admitted");
+        let t3 = Instant::now();
+        let got = j.access.open_value(&v).await.expect("open_value");
+        let t4 = Instant::now();
+        assert_eq!(got, Opened::Value(plain), "the sealed value opens");
+        for (part, took) in [
+            ("seal+put+admit+open_value", t4 - t0),
+            ("seal", t1 - t0),
+            ("put", t2 - t1),
+            ("admit", t3 - t2),
+            ("open_value", t4 - t3),
+        ] {
+            out.push((format!("m1 sealed {part} {size}"), took));
         }
     }
 
@@ -575,8 +720,14 @@ fn main() {
             Arc::new(BackendStore::open_fjall(scratch.join(which)).expect("a fjall store opens"))
         };
         let mut stores = [
-            ("MemoryStore", Subjects::new(memory).await),
-            ("BackendStore(fjall)", Subjects::new(fjall).await),
+            (
+                "MemoryStore",
+                Subjects::new(memory, &scratch.join("pib-memory")).await,
+            ),
+            (
+                "BackendStore(fjall)",
+                Subjects::new(fjall, &scratch.join("pib-fjall")).await,
+            ),
         ];
         // Per store, the lines in first-run order with their samples.
         let mut lines: Vec<Vec<(String, Vec<Duration>)>> = vec![Vec::new(); stores.len()];

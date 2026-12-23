@@ -38,6 +38,10 @@ pub struct DeviceSpec {
     /// with no role's data needing a cut; otherwise it is the hierarchical one `ndn-fwd init`
     /// made before the person schema.
     pub person_writes: bool,
+    /// Its person has a code-3 key (SHAPES-DATA-CORE §13.1d) its context lists, made and
+    /// certified by the person's first device and granted to the others, each holding it in
+    /// its own PIB ([`Plan::access`](crate::world::Plan)).
+    pub person_enc: bool,
     /// For a self-certifying person (`/user/<hash>`), the Ed25519 secret of its genesis root:
     /// the key `person` is named from (ndn-cert's `GenesisKey`), which signs version 1 of its
     /// trust context. `None` for a person named otherwise.
@@ -630,6 +634,26 @@ pub trait Provider: Send + Sync {
     ) -> anyhow::Result<Arc<dyn crate::policy::Policy>> {
         let _ = fabric;
         anyhow::bail!("this provider has no writer authority on {}", device.name())
+    }
+
+    /// `device`'s access (`ndn-access` over its writer authority, its person keys in its own
+    /// PIB): planned with code-3 keys ([`Plan::access`](crate::world::Plan)). Started once;
+    /// asked again it answers the same handle. A provider without it ([`Feature::Access`])
+    /// says so.
+    async fn access(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::access::Access>> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no access on {}", device.name())
+    }
+
+    /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key of its
+    /// person that no context version lists yet; the next version revoking a device lists it.
+    /// Answers its Name. A provider without it ([`Feature::Access`]) says so.
+    async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<Name> {
+        anyhow::bail!("this provider cannot rotate {}'s person key", by.name())
     }
 
     /// The codec of the records that cross an attach link (`ndn-rs` docs/specs/heap.md §16): it

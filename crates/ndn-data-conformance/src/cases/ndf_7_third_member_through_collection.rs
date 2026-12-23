@@ -18,7 +18,9 @@
 
 use std::time::Duration;
 
+use super::ac_kit::{hand_over, opens_nothing, reads, sealed};
 use super::po_kit::{changed, fetched, person, take, write};
+use crate::access::Reading;
 use crate::case::{Case, CaseFuture};
 use crate::ensure;
 use crate::feature::Feature;
@@ -29,7 +31,7 @@ pub(super) const CASE: Case = Case {
     id: "ndf_7",
     title: "A third member's write through the collection",
     slice: 9,
-    needs: &[Feature::Policy],
+    needs: &[Feature::Policy, Feature::Access],
     model: &["M4"],
     guards: "A member the reader never met is judged from Names the collection gives: Unproven \
              (asked again, the same) wanting the listed writer's trust context by Name, then \
@@ -42,16 +44,18 @@ pub(super) const CASE: Case = Case {
 const ALICE: Dev = Dev(0);
 const CAROL: Dev = Dev(1);
 const DAVE: Dev = Dev(2);
+const MALLORY: Dev = Dev(3);
 
 /// Dave's genesis root: he is `/user/<hash of its key>`, adopted by that name alone.
 const DAVE_KEY: [u8; 32] = [0xd7; 32];
 
 fn plan() -> Plan {
     let mut p = Plan::new();
-    p.policies();
+    p.access();
     p.member("alice", "laptop");
     p.member("carol", "phone");
     p.self_certifying_member(DAVE_KEY, "phone");
+    p.member("mallory", "phone");
     p.unheld(CAROL, DAVE);
     p
 }
@@ -103,6 +107,61 @@ fn run(w: &World) -> CaseFuture<'_> {
             j == Judged::Valid { writer: dave_ns },
             "with {wanted:?} fetched Carol judges Dave's version {j:?}"
         );
-        Ok(())
+        stage_four(w, &pv2, &d).await
     })
+}
+
+/// The stage-4 half: Alice lists Carol and Dave as readers of the collection. Dave seals a
+/// write; Carol reads it through what the collection gives (its list version and key packets,
+/// by Name); Mallory, a stranger to it, holding all of it opens nothing. Alice lets Dave go
+/// (`let_go`: his removal and a list without him, in one change) and seals again: Dave opens
+/// nothing of it.
+async fn stage_four(
+    w: &World,
+    pv: &ndn_heap::Name,
+    dave_first: &ndn_heap::Name,
+) -> Result<(), crate::Failure> {
+    let (alice, alice_a) = (w.policy(ALICE).await?, w.access(ALICE).await?);
+    let (carol, carol_a) = (w.policy(CAROL).await?, w.access(CAROL).await?);
+    let (dave, dave_a) = (w.policy(DAVE).await?, w.access(DAVE).await?);
+    let (mallory, mallory_a) = (w.policy(MALLORY).await?, w.access(MALLORY).await?);
+    let owner = person("alice");
+    let dave_ns = self_certifying_person(&DAVE_KEY);
+
+    alice.refresh().await?;
+    let listed = alice_a
+        .create_list(
+            pv,
+            &[
+                (person("carol"), Reading::Now),
+                (dave_ns.clone(), Reading::Now),
+            ],
+        )
+        .await?;
+    ensure!(
+        listed.pending.is_empty(),
+        "Alice's list left {:?} pending",
+        listed.pending
+    );
+    hand_over(w, &*alice_a, &*dave, &owner).await?;
+    let sealed_write = sealed(w, &*dave_a, &*dave, &listed.policy, &[], "dave sealed").await?;
+    hand_over(w, &*alice_a, &*carol, &owner).await?;
+    reads(w, &*carol_a, &*carol, &sealed_write, "dave sealed").await?;
+    opens_nothing(w, &*mallory_a, &*mallory, &*alice_a, &sealed_write).await?;
+
+    // The bound names what Alice holds of Dave's: both his writes.
+    take(w, &*alice, dave_first).await?;
+    take(w, &*alice, &sealed_write).await?;
+    alice.refresh().await?;
+    let gone = alice_a
+        .let_go(
+            &listed.policy,
+            &dave_ns,
+            &[dave_first.clone(), sealed_write.clone()],
+        )
+        .await?;
+    let after = sealed(w, &*alice_a, &*alice, &gone.policy, &[], "after dave").await?;
+    hand_over(w, &*alice_a, &*carol, &owner).await?;
+    reads(w, &*carol_a, &*carol, &after, "after dave").await?;
+    opens_nothing(w, &*dave_a, &*dave, &*alice_a, &after).await
 }

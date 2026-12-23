@@ -71,6 +71,8 @@ ndn-signer       = { path = "../ndn-rs/crates/security/ndn-signer" }
 ndn-refusal      = { path = "../ndn-rs/crates/core/ndn-refusal" }
 # ndn-data-conformance: the writer authority over those versions (refounding stage 3).
 ndn-policy       = { path = "../ndn-rs/crates/app/ndn-policy" }
+# ndn-data-conformance: access per reader person and hold proofs (refounding stage 4).
+ndn-access       = { path = "../ndn-rs/crates/app/ndn-access" }
 # ndn-data-conformance: the libraries a daemon sets a namespace's sync group up with — the
 # trust-context library (its strategy) and the link library (its route over a link).
 ndn-namespace    = { path = "../ndn-rs/crates/security/ndn-namespace" }

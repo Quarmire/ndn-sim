@@ -123,6 +123,17 @@ pub enum Edit {
         /// Versions of the person after whose positions the re-admission starts.
         after: Vec<Name>,
     },
+    /// `P_KEEP` (stage 4's hold proofs): forgetting a value by proofs needs `k` lower-ranked
+    /// holder persons proved, each proof lasting `validity_s`; `disposable` values are
+    /// forgotten with none.
+    Keep {
+        /// The holder persons a forget needs proved.
+        k: u8,
+        /// How long a proof lasts, in seconds.
+        validity_s: u32,
+        /// The values may be forgotten with no proof.
+        disposable: bool,
+    },
 }
 
 /// A data version to write ([`Policy::put`]).

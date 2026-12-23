@@ -88,7 +88,7 @@ pub(crate) struct NewPolicy {
     signer: Arc<dyn PacketSigner>,
     validator: Arc<Validator>,
     objects: Arc<ndn_object::Objects>,
-    policy: ndn_policy::Policy,
+    policy: Arc<ndn_policy::Policy>,
     net: Arc<Net>,
     cancel: CancellationToken,
     /// The lanes it claimed, by (pid, lane).
@@ -170,7 +170,8 @@ impl NewPolicy {
             sources,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("open the policy: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("open the policy: {e}"))
+        .map(Arc::new)?;
         let cancel = CancellationToken::new();
         let net = Arc::new(Net::new(engine.app_node(cancel.child_token()), LIFETIME));
         let started = Arc::new(NewPolicy {
@@ -191,6 +192,36 @@ impl NewPolicy {
         // Let the serving task register its prefix before anything is asked.
         tokio::time::sleep(Duration::from_millis(1)).await;
         Ok(started)
+    }
+
+    /// An application node on the device's forwarder, ending with the device.
+    pub(crate) fn app_node(&self) -> ndn_app::Node {
+        self.engine.app_node(self.cancel.child_token())
+    }
+
+    /// The device's `ndn-object` versions and store.
+    pub(crate) fn objects(&self) -> &Arc<ndn_object::Objects> {
+        &self.objects
+    }
+
+    /// The device's `ndn-policy`.
+    pub(crate) fn authority(&self) -> &Arc<ndn_policy::Policy> {
+        &self.policy
+    }
+
+    /// The node's validator: the trust contexts and certificates it holds.
+    pub(crate) fn validator(&self) -> &Arc<Validator> {
+        &self.validator
+    }
+
+    /// The device's packet signer.
+    pub(crate) fn signer(&self) -> &Arc<dyn PacketSigner> {
+        &self.signer
+    }
+
+    /// The device's network access as `ndn-object` asks over it.
+    pub(crate) fn net(&self) -> &Arc<Net> {
+        &self.net
     }
 
     fn serve_now(&self, prefix: &Name) {
@@ -215,7 +246,7 @@ impl NewPolicy {
 
     /// The claim on lane `lane` of `pid`'s stream: instance `i` claims lane `i`, so the lanes
     /// below are claimed first, each by its own instance (a live claim is returned unchanged).
-    async fn claim(&self, pid: &Name, lane: u16) -> Result<Claim, Failure> {
+    pub(crate) async fn claim(&self, pid: &Name, lane: u16) -> Result<Claim, Failure> {
         let held = self
             .claims
             .lock()
@@ -262,7 +293,7 @@ impl NewPolicy {
     }
 
     /// The stream and position of a held version.
-    fn position(&self, p: &PolicyId, v: &Name) -> Result<(StreamKey, u64), Failure> {
+    pub(crate) fn position(&self, p: &PolicyId, v: &Name) -> Result<(StreamKey, u64), Failure> {
         let wire = self
             .objects
             .store()
@@ -359,12 +390,44 @@ impl NewPolicy {
                     body.writers.sort();
                 }
             }
+            Edit::Keep {
+                k,
+                validity_s,
+                disposable,
+            } => {
+                body.keep = Some(ndn_policy::Keep {
+                    k,
+                    validity_s,
+                    disposable,
+                });
+            }
         }
         Ok(())
     }
+
+    /// Fetch `ns`'s newest trust context past every cache and adopt it (by its name alone when
+    /// none is held): what `ndn-access` calls a reader's context refreshed (L3).
+    pub(crate) async fn refresh_context(&self, ns: &Name) -> Result<(), Failure> {
+        if self.validator.keyring().held(ns).is_none() {
+            let link = ndn_cert::AnchorLink::by_name(ns)
+                .map_err(|e| Failure::new(format!("{ns}: no link by name: {e}")))?;
+            ndn_identity::adopt_anchor_link_via_engine(
+                &self.engine,
+                self.validator.keyring(),
+                &link,
+            )
+            .await
+            .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
+        } else {
+            ndn_identity::refresh_context_via_engine(&self.engine, self.validator.keyring(), ns)
+                .await
+                .map_err(|e| Failure::new(format!("refreshing {ns}'s context: {e}")))?;
+        }
+        self.refresh().await
+    }
 }
 
-fn version(name: &Name) -> Result<VersionName, Failure> {
+pub(crate) fn version(name: &Name) -> Result<VersionName, Failure> {
     VersionName::parse(name.clone()).map_err(refused("a version Name"))
 }
 
@@ -379,12 +442,14 @@ fn context_namespace(name: &Name) -> Option<Name> {
     Some(Name::from_components(c[..at].iter().cloned()))
 }
 
-/// A refusal of `what` as a failure carrying its next step and its reason's kind.
-fn refused(what: &'static str) -> impl Fn(Refused) -> Failure {
+/// A refusal of `what` as a failure carrying its next step and its reason's kind (stage 3's
+/// reasons, then stage 4's).
+pub(crate) fn refused(what: &'static str) -> impl Fn(Refused) -> Failure {
     move |r: Refused| {
         let next = next_text(r.reason.next());
         let kind = REASONS
             .iter()
+            .chain(crate::access::REASONS)
             .find(|(class, n, _)| *class == next && *n == r.reason.n())
             .map_or("Other", |(_, _, kind)| kind);
         Failure::answered(
@@ -395,7 +460,7 @@ fn refused(what: &'static str) -> impl Fn(Refused) -> Failure {
     }
 }
 
-fn next_text(next: NextStep) -> &'static str {
+pub(crate) fn next_text(next: NextStep) -> &'static str {
     match next {
         NextStep::None => "None",
         NextStep::RetryLater => "RetryLater",

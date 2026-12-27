@@ -108,7 +108,15 @@ fn run(w: &World) -> CaseFuture<'_> {
             .await
             .map_err(at("the offline laptop"))?;
 
-        let run = rekey(w, ROOT, TABLET, &[one.clone(), two.clone()]).await?;
+        let run = rekey(
+            w,
+            ROOT,
+            TABLET,
+            &[one.clone(), two.clone()],
+            None,
+            async || Ok(()),
+        )
+        .await?;
         ensure!(
             !run.checkpoints.is_empty(),
             "the root's run signed no checkpoint"

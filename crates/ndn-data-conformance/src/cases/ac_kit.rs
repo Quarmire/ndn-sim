@@ -248,13 +248,17 @@ pub(super) struct Rekeyed {
 /// every policy; RK4 re-signs the key packets the key signed before the loss; RK5 re-versions
 /// every list, the owner's packet wrapped to `E′`; RK6 signs `N+1` (the revocation, rotating to
 /// `E′`, its manifest the checkpoints by full name) after the last checkpoint; RK7 spreads it
-/// to every node and grants `E′` to the person's other devices. Lists, key packets and
-/// checkpoints reach others as the cases hand them over (stage 4 has no notices).
+/// to every node and grants `E′` to the person's other devices. Without `notices` lists, key
+/// packets and checkpoints reach others as the cases hand them over; with them they are held
+/// back from RK3 on and all announced just before `N+1` goes out (P4), `checked` looking on in
+/// between.
 pub(super) async fn rekey(
     w: &World,
     root: crate::world::Dev,
     lost: crate::world::Dev,
     policies: &[Name],
+    notices: Option<&dyn crate::notices::Notices>,
+    checked: impl AsyncFnOnce() -> Result<(), Failure>,
 ) -> Result<Rekeyed, Failure> {
     let (p, a) = (w.policy(root).await?, w.access(root).await?);
     let gone = w.policy(lost).await?;
@@ -272,6 +276,9 @@ pub(super) async fn rekey(
         held(&*a, &under(&a.person(), b"key")) == packets_before,
         "a key packet was made before E′ was certified"
     );
+    if let Some(n) = notices {
+        n.hold(true);
+    }
     // RK3.
     let mut checkpoints = Vec::new();
     for pv in policies {
@@ -293,6 +300,13 @@ pub(super) async fn rekey(
         tops.push(super::ob_kit::full(&wire)?);
     }
     let listed = a.readmits(&[(gone.key_digest(), at)], &tops)?;
+    checked().await?;
+    if let Some(n) = notices {
+        n.hold(false);
+        for pv in policies {
+            n.announced(pv).await?;
+        }
+    }
     w.revoke_listing(root, lost, &listed).await?;
     p.refresh().await?;
     Ok(Rekeyed {

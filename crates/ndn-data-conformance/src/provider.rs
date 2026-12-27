@@ -649,6 +649,35 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("this provider has no access on {}", device.name())
     }
 
+    /// `device`'s notices (`ndn-notice` over its writer authority). Started once; asked again it
+    /// answers the same handle. A provider without it ([`Feature::Notices`]) says so.
+    async fn notices(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::notices::Notices>> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no notices on {}", device.name())
+    }
+
+    /// What a power cut would leave now of `device`'s writer authority and notices.
+    async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no writer authority on {}", device.name())
+    }
+
+    /// `device`'s writer authority, access and notices are killed and start again on `image`, or
+    /// on what every write that returned left. Handles from before are of the dead process.
+    async fn restart_policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+        image: Option<Image>,
+    ) -> anyhow::Result<()> {
+        let _ = (fabric, image);
+        anyhow::bail!("this provider has no writer authority on {}", device.name())
+    }
+
     /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key of its
     /// person that no context version lists yet; the next version revoking a device lists it.
     /// Answers its Name. A provider without it ([`Feature::Access`]) says so.

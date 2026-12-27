@@ -612,6 +612,37 @@ impl Net {
             .connection
     }
 
+    /// An app of `d`'s own whose face has no right over the forwarder (R56): its connection and
+    /// its face.
+    pub fn restricted_face(&self, d: Dev) -> (Arc<dyn Connection>, ndn_transport::FaceId) {
+        let engine = self.engine(Fwd::Device(d));
+        let id = engine.faces().alloc_id();
+        let (face, handle) = ndn_face_local::InProcFace::new(id, 64);
+        engine.add_composed_face(
+            ndn_transport::Face::from_transport(face).restricted(ndn_transport::FaceRights::none()),
+            CancellationToken::new(),
+            ndn_transport::FacePersistency::OnDemand,
+        );
+        (Arc::new(ndn_app::InProcConnection::new(handle)), id)
+    }
+
+    /// Whether `d`'s forwarder would let `face` register `name`.
+    pub fn may_register(&self, d: Dev, face: ndn_transport::FaceId, name: &Name) -> bool {
+        self.engine(Fwd::Device(d)).face_may_register(face, name)
+    }
+
+    /// The hub's content store holds `wire` at `name` for a year, as a relay that turned
+    /// hostile would keep a forgery.
+    pub async fn poison(&self, name: &Name, wire: Bytes) {
+        let year = 365 * 24 * 3600 * 1_000_000_000;
+        let meta = ndn_store::CsMeta {
+            stale_at: self.fabric.clock().now_ns() + year,
+            revocation_epoch: None,
+        };
+        let cs = self.engine(Fwd::Hub).cs();
+        cs.insert_erased(wire, Arc::new(name.clone()), meta).await;
+    }
+
     /// A tap on the hub, the relay between every two devices: from now on it receives a copy of
     /// every Interest the hub forwards under `prefix`, as the relay forwards it. The hub reaches
     /// every device under `prefix` as before (its route there names every device's link beside
@@ -1530,6 +1561,33 @@ impl World {
             .access(&self.net.fabric, self.net.spec(d))
             .await
             .map_err(|e| Failure::new(format!("no access on device {}: {e:#}", d.0)))
+    }
+
+    /// `d`'s notices (`ndn-notice` over its writer authority), started at the first ask and the
+    /// same handle after, until [`restart_policy`](Self::restart_policy).
+    pub async fn notices(&self, d: Dev) -> Result<Arc<dyn crate::notices::Notices>, Failure> {
+        self.provider
+            .notices(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no notices on device {}: {e:#}", d.0)))
+    }
+
+    /// A copy of what a power cut would leave now of `d`'s writer authority and notices.
+    pub async fn policy_image(&self, d: Dev) -> Result<Image, Failure> {
+        self.provider
+            .policy_image(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("cannot image device {}: {e:#}", d.0)))
+    }
+
+    /// `d`'s process is killed and its writer authority starts again on `image`, or on what it
+    /// left ([`Provider::restart_policy`]); ask [`policy`](Self::policy),
+    /// [`access`](Self::access) and [`notices`](Self::notices) again.
+    pub async fn restart_policy(&self, d: Dev, image: Option<Image>) -> Result<(), Failure> {
+        self.provider
+            .restart_policy(&self.net.fabric, self.net.spec(d), image)
+            .await
+            .map_err(|e| Failure::new(format!("cannot restart device {}: {e:#}", d.0)))
     }
 
     /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key `E′` of

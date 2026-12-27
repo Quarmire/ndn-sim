@@ -1323,6 +1323,15 @@ impl Common {
         })
     }
 
+    /// The wires of the trust-context versions each namespace has signed, oldest first.
+    pub(crate) fn context_versions(&self) -> crate::new_notices::Versions {
+        let case = Arc::clone(&self.case);
+        Arc::new(move |ns| {
+            let case = case.lock().expect("the provider's lock");
+            (case.namespaces.get(ns)).map_or_else(Vec::new, |n| n.versions.clone())
+        })
+    }
+
     /// `node` follows its namespaces' trust contexts to the newest version each has signed (each
     /// version checked against the one it holds: signed by one of its anchors, newer) and
     /// adopts them, as context sync brings them to a node.

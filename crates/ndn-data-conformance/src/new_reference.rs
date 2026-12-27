@@ -145,6 +145,8 @@ struct Own {
     policies: BTreeMap<NodeId, Arc<crate::new_policy::NewPolicy>>,
     /// Each device's access (`ndn-access`), started at the first ask ([`Provider::access`]).
     accesses: BTreeMap<NodeId, Arc<crate::new_access::NewAccess>>,
+    /// Each device's notices (`ndn-notice`), started at the first ask ([`Provider::notices`]).
+    notices: BTreeMap<NodeId, Arc<crate::new_notices::NewNotices>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -171,12 +173,24 @@ impl NewReference {
         if let Some(policy) = held {
             return Ok(policy);
         }
+        self.start_policy(fabric, device, crate::new_policy::Disks::default())
+            .await
+    }
+
+    /// Start `device`'s writer authority on `disks`.
+    async fn start_policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+        disks: crate::new_policy::Disks,
+    ) -> anyhow::Result<Arc<crate::new_policy::NewPolicy>> {
         let started = crate::new_policy::NewPolicy::attach(
             fabric,
             device,
             self.signer(device)?,
             self.common.persons(),
             self.common.newest(),
+            disks,
         )
         .await?;
         let mut own = self.own.lock().expect("the provider's lock");
@@ -1217,6 +1231,7 @@ impl Provider for NewReference {
                 | Feature::Objects
                 | Feature::Policy
                 | Feature::Access
+                | Feature::Notices
         )
     }
 
@@ -1756,6 +1771,64 @@ impl Provider for NewReference {
         let mut own = self.own.lock().expect("the provider's lock");
         let access = own.accesses.entry(device.node).or_insert(started);
         Ok(Arc::clone(access) as Arc<dyn crate::access::Access>)
+    }
+
+    async fn notices(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::notices::Notices>> {
+        let held = self
+            .own
+            .lock()
+            .expect("the provider's lock")
+            .notices
+            .get(&device.node)
+            .cloned();
+        if let Some(notices) = held {
+            return Ok(notices);
+        }
+        let policy = self.started_policy(fabric, device).await?;
+        let started = crate::new_notices::NewNotices::attach(
+            policy,
+            self.common.context_versions(),
+            device.name(),
+        )
+        .await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        let notices = own.notices.entry(device.node).or_insert(started);
+        Ok(Arc::clone(notices) as Arc<dyn crate::notices::Notices>)
+    }
+
+    async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
+        let policy = self.started_policy(fabric, device).await?;
+        Ok(Image::new(policy.disks().image()))
+    }
+
+    async fn restart_policy(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+        image: Option<Image>,
+    ) -> anyhow::Result<()> {
+        let policy = self.started_policy(fabric, device).await?;
+        policy.stop();
+        let image = match image {
+            None => policy.disks().live(),
+            Some(i) => i
+                .into_inner::<crate::new_policy::DiskImage>()
+                .map_err(|_| anyhow::anyhow!("not an image of a policy device"))?,
+        };
+        let disks = policy.disks().booted(image);
+        {
+            let mut own = self.own.lock().expect("the provider's lock");
+            own.policies.remove(&device.node);
+            own.accesses.remove(&device.node);
+            own.notices.remove(&device.node);
+        }
+        // Its faces close and its notices end before the next run registers the same prefixes.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        self.start_policy(fabric, device, disks).await.map(|_| ())
     }
 
     async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<Name> {

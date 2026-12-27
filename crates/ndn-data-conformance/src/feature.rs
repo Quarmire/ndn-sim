@@ -101,6 +101,10 @@ pub enum Feature {
     /// and hold proofs, over the device's writer authority (`Provider::access`). Slice 9, as
     /// `Policy`.
     Access,
+    /// `ndn-notice` (refounding stage 5, SHAPES-DATA-CORE §13.5): a device announces its versions
+    /// in each collection's sync group and follows the others, over its writer authority
+    /// (`Provider::notices`). Slice 9, as `Policy`.
+    Notices,
 }
 
 impl Feature {
@@ -130,7 +134,8 @@ impl Feature {
             | Feature::PairRecords
             | Feature::Objects
             | Feature::Policy
-            | Feature::Access => 9,
+            | Feature::Access
+            | Feature::Notices => 9,
         }
     }
 
@@ -165,6 +170,7 @@ impl Feature {
             Feature::Objects => "objects",
             Feature::Policy => "writer authority",
             Feature::Access => "access per reader",
+            Feature::Notices => "notices",
         }
     }
 }

@@ -41,6 +41,11 @@ ndn-refusal = { workspace = true }
 ndn-policy  = { workspace = true }
 # Access per reader person, sealing and hold proofs (stage 4 cases, `new_access`).
 ndn-access  = { workspace = true }
+# Announcing and following a collection (stage 5 cases, `new_notices`).
+ndn-notice  = { workspace = true }
+# A restricted app face and a poisoned relay cache (nt17, nt19).
+ndn-face-local = { workspace = true }
+ndn-store   = { workspace = true }
 # A device's objects warn when serving its name ends (`new_objects`).
 tracing     = { workspace = true }
 # A device's served object prefixes run with the multicast strategy (`new_objects`).

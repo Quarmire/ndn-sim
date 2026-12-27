@@ -205,6 +205,27 @@ mod n2_members_read_each_other;
 mod ndf_2_two_heads_one_winner;
 mod ndf_6_members_and_withdrawal;
 mod ndf_7_third_member_through_collection;
+// Notices (refounding stage 5): `nt1`–`nt19` and `ndf_10`.
+mod nt10_a_follower_killed_at_random;
+mod nt11_restored_from_an_old_image;
+mod nt12_a_key_packet_from_another_member;
+mod nt13_what_a_removed_writer_left;
+mod nt14_a_stolen_tablet_revoked;
+mod nt15_told_once_of_each_change;
+mod nt16_no_name_reaches_management;
+mod nt17_a_poisoned_cache;
+mod nt18_covering_vectors_for_ever;
+mod nt19_a_restricted_app_hears_nothing;
+mod nt1_forged_vectors_change_nothing;
+mod nt2_back_after_a_thousand_writes;
+mod nt3_idle_members_grow_quiet;
+mod nt4_odd_notices_do_no_harm;
+mod nt5_from_a_member_while_the_writer_is_away;
+mod nt6_killed_before_it_announced;
+mod nt7_every_member_holds_every_notice;
+mod nt8_keeping_up;
+mod nt9_by_name_or_by_group;
+mod nt_kit;
 mod o1_cut_recheck;
 mod o2_readmit;
 mod o3_many_writers;
@@ -428,4 +449,24 @@ pub const CASES: &[Case] = &[
     ob13_heads_forgets_values_only::CASE,
     po11_cut_tip_values_forgotten::CASE,
     fng4r_forget_races_fetch::CASE,
+    nt1_forged_vectors_change_nothing::CASE,
+    nt2_back_after_a_thousand_writes::CASE,
+    nt3_idle_members_grow_quiet::CASE,
+    nt4_odd_notices_do_no_harm::CASE,
+    nt5_from_a_member_while_the_writer_is_away::CASE,
+    nt6_killed_before_it_announced::CASE,
+    nt7_every_member_holds_every_notice::CASE,
+    nt8_keeping_up::CASE,
+    nt9_by_name_or_by_group::CASE,
+    nt10_a_follower_killed_at_random::CASE,
+    nt11_restored_from_an_old_image::CASE,
+    nt12_a_key_packet_from_another_member::CASE,
+    nt13_what_a_removed_writer_left::CASE,
+    nt14_a_stolen_tablet_revoked::CASE,
+    nt15_told_once_of_each_change::CASE,
+    nt16_no_name_reaches_management::CASE,
+    nt17_a_poisoned_cache::CASE,
+    nt18_covering_vectors_for_ever::CASE,
+    nt19_a_restricted_app_hears_nothing::CASE,
+    nt15_told_once_of_each_change::NDF_10,
 ];

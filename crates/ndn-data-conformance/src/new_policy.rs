@@ -9,6 +9,7 @@
 //! route over its link, as `new_objects` serves a device's name: an Interest from the network
 //! reaches it, and one it sends under its person's name reaches the other devices too.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,11 +33,12 @@ use ndn_security::{
 use ndn_signer::StreamKey;
 use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sim::{Fabric, NodeId};
-use ndn_sync::{DataStore, MemoryStore};
+use ndn_sync::DataStore;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::case::Failure;
+use crate::crash_store::CrashStore;
 use crate::policy::{
     Admission, Edit, HeadsRead, Judged, MembersRead, Policy, REASONS, RatifyRead, Write, now_ms,
 };
@@ -79,6 +81,47 @@ impl Signer for DeviceKey {
     }
 }
 
+/// What a device keeps through a restart: its objects, its policy's records, its notices'
+/// records, and its node's suspect marks once made.
+#[derive(Clone, Default)]
+pub(crate) struct Disks {
+    pub objects: Arc<CrashStore>,
+    pub policy: Arc<CrashStore>,
+    pub notices: Arc<CrashStore>,
+    marks: Option<Arc<SuspectMarks>>,
+}
+
+/// The octets of a device's disks at one moment.
+#[derive(Clone)]
+pub(crate) struct DiskImage([BTreeMap<Name, Bytes>; 3]);
+
+impl Disks {
+    fn each(&self) -> [&CrashStore; 3] {
+        [&self.objects, &self.policy, &self.notices]
+    }
+
+    /// What a power cut would leave now.
+    pub(crate) fn image(&self) -> DiskImage {
+        DiskImage(self.each().map(CrashStore::durable))
+    }
+
+    /// What a killed process leaves: every write that returned.
+    pub(crate) fn live(&self) -> DiskImage {
+        DiskImage(self.each().map(CrashStore::live))
+    }
+
+    /// The same node's disks, holding `image`.
+    pub(crate) fn booted(&self, image: DiskImage) -> Disks {
+        let [objects, policy, notices] = image.0.map(|i| Arc::new(CrashStore::booted(i)));
+        Disks {
+            objects,
+            policy,
+            notices,
+            marks: self.marks.clone(),
+        }
+    }
+}
+
 /// One device's writer authority over `ndn-policy`.
 pub(crate) struct NewPolicy {
     person: Name,
@@ -92,6 +135,7 @@ pub(crate) struct NewPolicy {
     policy: Arc<ndn_policy::Policy>,
     net: Arc<Net>,
     cancel: CancellationToken,
+    disks: Disks,
     /// What a fresh fetch of a person's trust context answers.
     newest: Newest,
     /// The lanes it claimed, by (pid, lane).
@@ -105,7 +149,7 @@ impl Drop for NewPolicy {
 }
 
 impl NewPolicy {
-    /// Start `device`'s policy on its node, on an empty store, signing with `key`; its marks
+    /// Start `device`'s policy on its node, on `disks`, signing with `key`; its marks
     /// watch `persons`, and `newest` answers for a fresh fetch of a person's trust context.
     pub(crate) async fn attach(
         fabric: &Fabric,
@@ -113,6 +157,7 @@ impl NewPolicy {
         key: Arc<dyn Signer>,
         persons: Vec<Name>,
         newest: Newest,
+        mut disks: Disks,
     ) -> anyhow::Result<Arc<NewPolicy>> {
         let engine = fabric
             .engine_of(device.node)
@@ -124,15 +169,24 @@ impl NewPolicy {
         let validator = engine
             .validator()
             .with_context(|| format!("node {} has no validator", device.node))?;
-        let marks = SuspectMarks::open(
-            Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>,
-            persons,
-            now_ms,
-        )
-        .map_err(|e| anyhow::anyhow!("suspect marks: {e}"))?;
-        validator
-            .attach_suspect_marks(Arc::clone(&marks))
-            .map_err(|_| anyhow::anyhow!("node {} has suspect marks already", device.node))?;
+        let marks = match &disks.marks {
+            Some(marks) => Arc::clone(marks),
+            None => {
+                let marks = SuspectMarks::open(
+                    Arc::new(MemorySuspectStore::new()) as Arc<dyn SuspectStore>,
+                    persons,
+                    now_ms,
+                )
+                .map_err(|e| anyhow::anyhow!("suspect marks: {e}"))?;
+                validator
+                    .attach_suspect_marks(Arc::clone(&marks))
+                    .map_err(|_| {
+                        anyhow::anyhow!("node {} has suspect marks already", device.node)
+                    })?;
+                disks.marks = Some(Arc::clone(&marks));
+                marks
+            }
+        };
         let own: [u8; 32] = key
             .public_key()
             .context("the device's key has no public key")?
@@ -141,7 +195,7 @@ impl NewPolicy {
             .context("the device's key is not Ed25519")?;
         let key_name = key.key_name().clone();
         let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(DeviceKey(key))));
-        let store = Store::open(Arc::new(MemoryStore::new()) as Arc<dyn DataStore>)
+        let store = Store::open(Arc::clone(&disks.objects) as Arc<dyn DataStore>)
             .map_err(|e| anyhow::anyhow!("open the store: {e}"))?;
         let ledger = LocalLedger::open(store, &[own])
             .map_err(|e| anyhow::anyhow!("open the ledger: {e}"))?;
@@ -165,7 +219,7 @@ impl NewPolicy {
         ];
         let policy = ndn_policy::Policy::open(
             Arc::clone(&objects),
-            Arc::new(MemoryStore::new()) as Arc<dyn DataStore>,
+            Arc::clone(&disks.policy) as Arc<dyn DataStore>,
             Arc::new(ValidatorTrust::new(
                 Arc::clone(&validator),
                 key_name.clone(),
@@ -190,6 +244,7 @@ impl NewPolicy {
             policy,
             net,
             cancel,
+            disks,
             newest,
             claims: Mutex::new(Vec::new()),
         });
@@ -202,6 +257,26 @@ impl NewPolicy {
     /// An application node on the device's forwarder, ending with the device.
     pub(crate) fn app_node(&self) -> ndn_app::Node {
         self.engine.app_node(self.cancel.child_token())
+    }
+
+    /// A connection of its own to the device's forwarder, ending with the device.
+    pub(crate) fn app_face(&self) -> Arc<dyn ndn_app::Connection> {
+        self.engine.app_face(self.cancel.child_token()).connection
+    }
+
+    /// What the device keeps through a restart.
+    pub(crate) fn disks(&self) -> &Disks {
+        &self.disks
+    }
+
+    /// The process ends: its faces and serving tasks with it.
+    pub(crate) fn stop(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Cancelled once the process ended.
+    pub(crate) fn ended(&self) -> &CancellationToken {
+        &self.cancel
     }
 
     /// The device's `ndn-object` versions and store.
@@ -289,7 +364,7 @@ impl NewPolicy {
     }
 
     /// The policy a `pol` version Name is a version of.
-    fn policy_of(policy: &Name) -> Result<PolicyId, Failure> {
+    pub(crate) fn policy_of(policy: &Name) -> Result<PolicyId, Failure> {
         let v = version(policy)?;
         Ok(PolicyId {
             owner: v.writer(),

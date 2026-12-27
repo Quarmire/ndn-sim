@@ -63,10 +63,12 @@ mod new_access;
 mod new_attach;
 mod new_channels;
 pub mod new_invite;
+pub(crate) mod new_notices;
 mod new_objects;
 mod new_pair;
 mod new_policy;
 pub mod new_reference;
+pub mod notices;
 pub mod objects;
 pub mod pair;
 pub mod policy;
@@ -86,6 +88,7 @@ pub use channel::{ChannelEvent, ChannelEvidence, ChannelItems, ChannelTrust, Cha
 pub use feature::Feature;
 pub use invite::{GrantEvent, GrantLog, JoinedList};
 pub use new_reference::NewReference;
+pub use notices::{Notices, Standing};
 pub use objects::{ForgetHow, Kept, ObjectAlert, ObjectDraft, Objects, Took};
 pub use pair::{
     CodeDerived, CodeInput, CodeRead, CodeRole, PairHeld, PairNamespace, PairRead, PairRecords,

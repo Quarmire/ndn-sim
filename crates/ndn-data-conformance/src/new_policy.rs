@@ -406,24 +406,41 @@ impl NewPolicy {
     }
 
     /// Fetch `ns`'s newest trust context past every cache and adopt it (by its name alone when
-    /// none is held): what `ndn-access` calls a reader's context refreshed (L3).
-    pub(crate) async fn refresh_context(&self, ns: &Name) -> Result<(), Failure> {
-        if self.validator.keyring().held(ns).is_none() {
+    /// none is held), then judge again. What `ndn-policy` (A2) and `ndn-access` (L3) call a
+    /// context refreshed: when the fetch began, and the version it answered.
+    pub(crate) async fn refresh_context(
+        &self,
+        ns: &Name,
+    ) -> Result<(ndn_policy::Fetching, u64), Failure> {
+        let keyring = self.validator.keyring();
+        if keyring.held(ns).is_none() {
             let link = ndn_cert::AnchorLink::by_name(ns)
                 .map_err(|e| Failure::new(format!("{ns}: no link by name: {e}")))?;
-            ndn_identity::adopt_anchor_link_via_engine(
-                &self.engine,
-                self.validator.keyring(),
-                &link,
-            )
-            .await
-            .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
-        } else {
-            ndn_identity::refresh_context_via_engine(&self.engine, self.validator.keyring(), ns)
+            ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link)
                 .await
-                .map_err(|e| Failure::new(format!("refreshing {ns}'s context: {e}")))?;
+                .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
         }
-        self.refresh().await
+        let began = self.policy.fetching();
+        let answered = ndn_identity::refresh_context_via_engine(&self.engine, keyring, ns)
+            .await
+            .map_err(|e| Failure::new(format!("refreshing {ns}'s context: {e}")))?;
+        let version = match answered {
+            ndn_cert::ContextRefresh::Current { version } => version,
+            ndn_cert::ContextRefresh::UpstreamOlder { offered, .. } => offered,
+            ndn_cert::ContextRefresh::Updated(u) => u.context.version(),
+        };
+        self.judge_again().await?;
+        self.policy.refreshed(ns, &began, version);
+        Ok((began, version))
+    }
+
+    /// Judge again what arrivals and trust moves touched.
+    async fn judge_again(&self) -> Result<(), Failure> {
+        self.policy
+            .refresh()
+            .await
+            .map(|_| ())
+            .map_err(refused("refresh"))
     }
 }
 
@@ -622,7 +639,7 @@ impl Policy for NewPolicy {
                 )
                 .await
                 .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
-                self.refresh().await?;
+                self.judge_again().await?;
             }
             return Ok(Admission::Stored);
         }
@@ -705,20 +722,25 @@ impl Policy for NewPolicy {
         })
     }
 
-    fn take_withdrawn(&self) -> Vec<Name> {
-        self.policy
-            .take_withdrawn()
-            .into_iter()
-            .map(|(_, oid)| oid)
-            .collect()
+    fn take_changed(&self) -> Option<Vec<Name>> {
+        match self.policy.take_changed() {
+            ndn_policy::Changed::All => None,
+            ndn_policy::Changed::These(those) => {
+                Some(those.into_iter().map(|(_, oid)| oid).collect())
+            }
+        }
     }
 
     async fn refresh(&self) -> Result<(), Failure> {
-        self.policy
-            .refresh()
-            .await
-            .map(|_| ())
-            .map_err(refused("refresh"))
+        // This world serves no trust context by name: `World::spread` brings each new version to
+        // the nodes it reaches, so the version held is what a fetch now answers with there.
+        let began = self.policy.fetching();
+        let held = self.validator.keyring().held(&self.person);
+        self.judge_again().await?;
+        if let Some(ctx) = held {
+            self.policy.refreshed(&self.person, &began, ctx.version());
+        }
+        Ok(())
     }
 
     fn mark(&self, key: &Name, since_ms: u64) -> Result<(), Failure> {

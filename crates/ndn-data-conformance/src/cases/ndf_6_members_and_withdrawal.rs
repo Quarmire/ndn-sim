@@ -8,7 +8,7 @@
 //! The guard: `members()` lists the writers and, after the removal, Bob among the removed (S5);
 //! nothing new of Bob's counts and what he wrote before stays; a device that showed the later
 //! value withdraws it once the policy arrives — its heads fall back to Bob's earlier version and
-//! `take_withdrawn` names the document.
+//! `take_changed` names the document.
 //!
 //! Devices: alice's laptop (the owner), bob's phone, carol's phone, dan's phone.
 
@@ -104,7 +104,6 @@ fn run(w: &World) -> CaseFuture<'_> {
             ))
             .await?;
 
-        dan.take_withdrawn();
         ensure!(
             take(w, &*dan, &b2).await?.valid(),
             "Dan refuses Bob's later version"
@@ -115,6 +114,7 @@ fn run(w: &World) -> CaseFuture<'_> {
             "before the removal reaches him Dan shows {heads:?}, not Bob's later version"
         );
 
+        dan.take_changed();
         fetched(w, &*dan, &pv2).await?;
         dan.refresh().await?;
         let heads = dan.heads(&pv, &b1).await?;
@@ -122,10 +122,12 @@ fn run(w: &World) -> CaseFuture<'_> {
             heads.all == vec![b1.clone()] && heads.winner == Some(b1.clone()),
             "after the removal Dan shows {heads:?}, not Bob's earlier version"
         );
-        let withdrawn = dan.take_withdrawn();
+        let changed = dan.take_changed().unwrap_or_default();
+        let document = ndn_object::VersionName::parse(b1.clone()).map(|v| v.pid());
+        // The policy governs the document it is named after: one oid for both.
         ensure!(
-            withdrawn.len() == 1,
-            "Dan's withdrawn objects are {withdrawn:?}, not the document once"
+            document.is_ok_and(|d| changed == [d]),
+            "Dan's changed objects are {changed:?}, not the document once"
         );
         let j = settled(w, &*dan, &b2).await?;
         ensure!(removed(&j), "Dan judges Bob's later version {j:?}");

@@ -232,10 +232,13 @@ pub trait Policy: Send + Sync {
     /// The heads of the object `of` (any of its versions) under the policy `policy`.
     async fn heads(&self, policy: &Name, of: &Name) -> Result<HeadsRead, Failure>;
 
-    /// The objects (by oid: root ‖ readable) whose heads lost a version since the last call.
-    fn take_withdrawn(&self) -> Vec<Name>;
+    /// The objects (by oid: root ‖ readable; a policy by its own) of which a version became
+    /// valid or stopped being valid since the last call; `None`: too many to say, or nobody
+    /// has looked yet.
+    fn take_changed(&self) -> Option<Vec<Name>>;
 
-    /// Take note that the trust state was refreshed: heads admitted up to now may be merged.
+    /// The device's own person's trust context was fetched fresh now, and it judges again:
+    /// heads admitted before that may be merged.
     async fn refresh(&self) -> Result<(), Failure>;
 
     /// The device marks `key` suspected since `since_ms` (stage 1c).

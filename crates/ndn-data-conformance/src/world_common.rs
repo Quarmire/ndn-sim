@@ -676,6 +676,11 @@ impl Common {
         // version later ones (revocations, a recovery) follow from. As a new context from
         // `ndn-fwd init`, it lists every device role (admin, member, node, guest) among those
         // whose data needs a cut once their certificate lapsed.
+        let needs_cut = |ctx: SignedTrustContext| {
+            ndn_cert::Role::DATA_REQUIRES_CUT
+                .into_iter()
+                .fold(ctx, |ctx, role| ctx.with_data_requires_cut(role.as_str()))
+        };
         let mut contexts: Vec<Arc<SignedTrustContext>> = Vec::with_capacity(anchors.len());
         for (person, (root, anchor)) in &anchors {
             let genesis = geneses.get(person);
@@ -690,10 +695,12 @@ impl Common {
                     .find(|(p, _)| p == person)
                     .map(|(_, c)| c.key_name().clone())
                     .with_context(|| format!("{person} has no device"))?;
-                let mut ctx = SignedTrustContext::hierarchical(person.clone())
-                    .with_version(version)
-                    .schema_authoritative()
-                    .with_key_role(KeyRole::ROOT_DEVICE, root_device);
+                let mut ctx = needs_cut(
+                    SignedTrustContext::hierarchical(person.clone())
+                        .with_version(version)
+                        .schema_authoritative()
+                        .with_key_role(KeyRole::ROOT_DEVICE, root_device),
+                );
                 // A person planned with a code-3 key (stage 1d): its root device makes and
                 // certifies it, the context lists it, and it is granted to the other devices.
                 let enc_devices: Vec<Name> = devices
@@ -724,10 +731,7 @@ impl Common {
                 ctx.set_schema(person_writes_schema(person)?);
                 ctx
             } else {
-                ndn_cert::Role::DATA_REQUIRES_CUT.into_iter().fold(
-                    SignedTrustContext::hierarchical(person.clone()).with_version(version),
-                    |ctx, role| ctx.with_data_requires_cut(role.as_str()),
-                )
+                needs_cut(SignedTrustContext::hierarchical(person.clone()).with_version(version))
             };
             anyhow::ensure!(
                 ctx.add_anchor(anchor.clone()),

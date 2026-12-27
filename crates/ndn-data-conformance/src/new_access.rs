@@ -345,8 +345,8 @@ impl Access for NewAccess {
         // L3: wrap only to keys of contexts refreshed first (fetched MustBeFresh, adopted).
         let r = self.access.readers(&p).await.map_err(refused("readers"))?;
         for person in r.agreed.iter().chain(&r.confirm).map(|r| &r.person) {
-            self.policy.refresh_context(person).await?;
-            self.access.refreshed(person);
+            let (began, version) = self.policy.refresh_context(person).await?;
+            self.access.refreshed(person, &began, version);
         }
         self.access
             .wrap_pending(&p)

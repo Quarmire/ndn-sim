@@ -159,8 +159,12 @@ pub(crate) type Route = Arc<dyn Fn(&Name) + Send + Sync>;
 /// trust-context versions, the manifest servers, the flows of a namespace's root.
 #[derive(Default)]
 pub(crate) struct Common {
-    case: Mutex<Case>,
+    case: Arc<Mutex<Case>>,
 }
+
+/// The newest version of a namespace's trust context its root signed, wherever it has spread:
+/// what a fresh fetch of it answers.
+pub(crate) type Newest = Arc<dyn Fn(&Name) -> Option<u64> + Send + Sync>;
 
 /// The schema of `person`, whose devices write under the person (SHAPES-R47 rule P, as
 /// `ndn-policy`'s own tests state it): the person's key signs anything under the person,
@@ -1308,6 +1312,15 @@ impl Common {
             held.insert(full, wire);
         }
         Ok(())
+    }
+
+    /// See [`Newest`].
+    pub(crate) fn newest(&self) -> Newest {
+        let case = Arc::clone(&self.case);
+        Arc::new(move |ns| {
+            let case = case.lock().expect("the provider's lock");
+            case.namespaces.get(ns).map(|n| n.versions.len() as u64)
+        })
     }
 
     /// `node` follows its namespaces' trust contexts to the newest version each has signed (each

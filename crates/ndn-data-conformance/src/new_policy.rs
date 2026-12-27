@@ -41,6 +41,7 @@ use crate::policy::{
     Admission, Edit, HeadsRead, Judged, MembersRead, Policy, REASONS, RatifyRead, Write, now_ms,
 };
 use crate::provider::DeviceSpec;
+use crate::world_common::Newest;
 
 /// How long one ask over the network waits for its answer.
 const LIFETIME: Duration = Duration::from_secs(2);
@@ -91,6 +92,8 @@ pub(crate) struct NewPolicy {
     policy: Arc<ndn_policy::Policy>,
     net: Arc<Net>,
     cancel: CancellationToken,
+    /// What a fresh fetch of a person's trust context answers.
+    newest: Newest,
     /// The lanes it claimed, by (pid, lane).
     claims: Mutex<Vec<(Name, u16, Claim)>>,
 }
@@ -103,12 +106,13 @@ impl Drop for NewPolicy {
 
 impl NewPolicy {
     /// Start `device`'s policy on its node, on an empty store, signing with `key`; its marks
-    /// watch `persons`.
+    /// watch `persons`, and `newest` answers for a fresh fetch of a person's trust context.
     pub(crate) async fn attach(
         fabric: &Fabric,
         device: &DeviceSpec,
         key: Arc<dyn Signer>,
         persons: Vec<Name>,
+        newest: Newest,
     ) -> anyhow::Result<Arc<NewPolicy>> {
         let engine = fabric
             .engine_of(device.node)
@@ -186,6 +190,7 @@ impl NewPolicy {
             policy,
             net,
             cancel,
+            newest,
             claims: Mutex::new(Vec::new()),
         });
         started.serve_now(&device.person);
@@ -733,12 +738,13 @@ impl Policy for NewPolicy {
 
     async fn refresh(&self) -> Result<(), Failure> {
         // This world serves no trust context by name: `World::spread` brings each new version to
-        // the nodes it reaches, so the version held is what a fetch now answers with there.
+        // the nodes it reaches. The newest one signed is what a fetch answers with now: where it
+        // has not spread, the answer is not what the node holds, and opens nothing.
         let began = self.policy.fetching();
-        let held = self.validator.keyring().held(&self.person);
+        let answered = (self.newest)(&self.person);
         self.judge_again().await?;
-        if let Some(ctx) = held {
-            self.policy.refreshed(&self.person, &began, ctx.version());
+        if let Some(version) = answered {
+            self.policy.refreshed(&self.person, &began, version);
         }
         Ok(())
     }

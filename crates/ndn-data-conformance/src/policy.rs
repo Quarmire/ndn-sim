@@ -1,4 +1,4 @@
-//! The neutral surface the policy cases (`po1`…`po20`, `fng5`, `ndf_2` and the stage-3 halves of
+//! The neutral surface the policy cases (`po1`…`po21`, `fng5`, `ndf_2` and the stage-3 halves of
 //! `ndf_6` and `ndf_7`) drive: one device's writer authority over `ndn-object` versions — a
 //! policy's versions under a single owner, its writers and standing removals, the verdict on each
 //! held version, and the heads of an object (SHAPES-DATA-CORE §13.3).
@@ -39,6 +39,7 @@ pub const REASONS: &[(&str, u8, &str)] = &[
     ("RetryLater", 34, "LanesLive"),
     ("RetryLater", 35, "ClaimsLive"),
     ("RetryLater", 36, "ReservationsOpen"),
+    ("RetryLater", 38, "RefreshFirst"),
     ("FixLocal", 32, "ClaimLapsed"),
     ("FixLocal", 33, "StreamExhausted"),
     ("FixLocal", 34, "SourceUnreadable"),

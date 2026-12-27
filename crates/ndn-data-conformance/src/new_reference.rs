@@ -176,6 +176,7 @@ impl NewReference {
             device,
             self.signer(device)?,
             self.common.persons(),
+            self.common.newest(),
         )
         .await?;
         let mut own = self.own.lock().expect("the provider's lock");

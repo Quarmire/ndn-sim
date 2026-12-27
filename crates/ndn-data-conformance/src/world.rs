@@ -927,6 +927,18 @@ impl World {
         device: Dev,
         exact: &[Name],
     ) -> Result<(), Failure> {
+        self.revoke_listing_at(by, device, exact).await?;
+        self.spread_all().await
+    }
+
+    /// As [`revoke_listing`](Self::revoke_listing), but the new version stays on `by`'s node
+    /// until [`spread`](Self::spread) carries it further.
+    pub async fn revoke_listing_at(
+        &self,
+        by: Dev,
+        device: Dev,
+        exact: &[Name],
+    ) -> Result<(), Failure> {
         self.provider
             .revoke_listing(
                 &self.net.fabric,
@@ -935,8 +947,7 @@ impl World {
                 exact,
             )
             .await
-            .map_err(|e| Failure::new(format!("revoke failed: {e:#}")))?;
-        self.spread_all().await
+            .map_err(|e| Failure::new(format!("revoke failed: {e:#}")))
     }
 
     /// The newest trust-context versions reach `d`'s node (see [`Provider::spread`]).

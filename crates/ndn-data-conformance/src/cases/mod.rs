@@ -239,6 +239,7 @@ mod po18_deep_proof_budget;
 mod po19_self_made_policy;
 mod po1_removed_offline;
 mod po20_writer_signs_policy;
+mod po21_unheard_revocation_not_merged;
 mod po2_stolen_phone;
 mod po3_concurrent_removals;
 mod po4_three_heads_all_orders;
@@ -403,6 +404,7 @@ pub const CASES: &[Case] = &[
     po18_deep_proof_budget::CASE,
     po19_self_made_policy::CASE,
     po20_writer_signs_policy::CASE,
+    po21_unheard_revocation_not_merged::CASE,
     fng5_unjudged_relay_judged_reader::CASE,
     ndf_2_two_heads_one_winner::CASE,
     ndf_6_members_and_withdrawal::CASE,

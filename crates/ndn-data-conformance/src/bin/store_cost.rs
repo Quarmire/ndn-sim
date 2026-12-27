@@ -1,5 +1,6 @@
-//! `store_cost [--rounds N]` — the store cost table of SHAPES-DATA-CORE §13.2 and stage 3's
-//! `m1` (§13.3 Measurement, §13.2a): what `ndn-object` pays per store operation against
+//! `store_cost [--rounds N] [--m2 VERSIONS]` — the store cost table of SHAPES-DATA-CORE §13.2
+//! and stage 3's `m1` (§13.3 Measurement, §13.2a), or stage 5's `m2` (§13.5) alone: what
+//! `ndn-object` pays per store operation against
 //! `ndn-heap`'s equivalent, on `ndn-sync`'s `MemoryStore` and on its `BackendStore` over fjall
 //! in a scratch directory under `/tmp/ObjectConformance/`. Run it in release (`cargo run
 //! --release -p ndn-data-conformance --bin store_cost`).
@@ -44,6 +45,14 @@
 //! Every round runs each operation once, in this order, on each store (round robin), so drift
 //! in the machine's load meets every operation alike. It prints the median and the 99th
 //! percentile per operation and store, with `/proc/loadavg` before and after and the CPU model.
+//!
+//! `--m2 VERSIONS` measures, on each store, one collection of that many versions of 100 octets,
+//! each announced: writing them (`Objects::put` until `Notices::announced`), judging all of them
+//! again after a change of the policy and after a new version of the person's trust context
+//! (`Policy::refresh`), and opening again (the store and ledger, `Policy::open`, then
+//! `Notices::open` and `join`). Then, on two devices of the person on one forwarder, the time
+//! from the start of a `put` to the other device's `take_changed` naming it, against heap's from
+//! `put` to the other node's `kept`, 100 each in turn.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,11 +60,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ndn_access::{LocalOpener, Opened, Sealed, ValidatorPersonKeys};
-use ndn_app::{AppError, Connection};
+use ndn_app::{AppError, Connection, EngineAppExt, EngineBuilder, ForwarderEngine};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
-use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, ObjectRoot, Objects, Oid, Store, Value};
-use ndn_packet::SignatureType;
+use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value};
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::{NameComponent, SignatureType};
 use ndn_policy::{
     ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource, Trust,
     ValidatorTrust, Verdict,
@@ -68,6 +77,7 @@ use ndn_security::{
 };
 use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
 use ndn_sync::{BackendStore, DataStore, MemoryStore};
+use tokio_util::sync::CancellationToken;
 
 const SIZES: [(usize, &str); 3] = [(1024, "1KiB"), (64 * 1024, "64KiB"), (1024 * 1024, "1MiB")];
 
@@ -663,6 +673,424 @@ async fn heap(store: Arc<dyn DataStore>) -> Heap {
     .expect("the space is created")
 }
 
+/// A device of `/bench` on `engine`, its stores kept for a restart.
+struct Follower {
+    objects: Arc<Objects>,
+    policy: Arc<Policy>,
+    notices: Arc<ndn_notice::Notices>,
+    keyring: Arc<Keyring>,
+    claim: Claim,
+    /// What opening took: the store, ledger and policy, then the notices and the join.
+    opened: (Duration, Duration),
+    cancel: CancellationToken,
+    _answering: (ndn_app::Node, Vec<ndn_app::ServeGuard>),
+}
+
+/// The host has every context.
+struct Held;
+
+impl ndn_notice::Contexts for Held {
+    fn want(&self, _: &Name, _: Vec<Name>) {}
+    fn held(&self, _: &Name) -> Vec<Bytes> {
+        Vec::new()
+    }
+}
+
+/// Version `v` of `/bench`'s trust context.
+fn bench_context(v: u64) -> SignedTrustContext {
+    let root = Ed25519Signer::from_seed(&[3; 32], name("/bench/KEY/0"));
+    let (anchor, _) = certificates(&root, &device_key());
+    let mut schema = TrustSchema::new();
+    for rule in [
+        "/<p>/<**r> => /<p>/KEY/<k>",
+        "/<p>/<**r> => /<p>/admin/<d>/KEY/<k>",
+    ] {
+        schema.add_rule(SchemaRule::parse(rule).expect("a schema rule"));
+    }
+    let ctx = SignedTrustContext::hierarchical(name("/bench"))
+        .with_version(v)
+        .schema_authoritative()
+        .with_key_role(KeyRole::ROOT_DEVICE, device_key().key_name().clone());
+    assert!(ctx.add_anchor(anchor));
+    ctx.set_schema(schema);
+    ctx
+}
+
+/// The collection `m2` measures.
+fn m2_collection() -> (Oid, PolicyId) {
+    let oid = Oid {
+        root: ObjectRoot::derived(&name("/bench"), b"m2"),
+        readable: Vec::new(),
+    };
+    let pid = oid.pid();
+    let p = PolicyId {
+        owner: name("/bench"),
+        pid,
+    };
+    (oid, p)
+}
+
+impl Follower {
+    /// Open the device of the key `seed`, `/bench/admin/<d>`, on `disks` (objects, policy,
+    /// notices), and follow the collection, creating it when `create`.
+    async fn open(
+        engine: &ForwarderEngine,
+        (d, seed): (&str, u8),
+        disks: &[Arc<dyn DataStore>; 3],
+        create: bool,
+    ) -> Follower {
+        let root = Ed25519Signer::from_seed(&[3; 32], name("/bench/KEY/0"));
+        let device = name("/bench/admin").append(d);
+        let key = device.clone().append("KEY").append("1");
+        let ed = Ed25519Signer::from_seed(&[seed; 32], key.clone());
+        let own = ed.public_key_bytes();
+        let keyring = Arc::new(Keyring::new());
+        keyring
+            .adopt(Arc::new(bench_context(1)))
+            .expect("the context is adopted");
+        let certs = Arc::new(CertCache::new());
+        for (seed, d) in [(7, "d"), (8, "e")] {
+            let k = name("/bench/admin").append(d).append("KEY").append("1");
+            certs.insert(certificates(&root, &Ed25519Signer::from_seed(&[seed; 32], k)).1);
+        }
+        let validator = Arc::new(Validator::with_keyring(
+            Arc::clone(&keyring),
+            certs,
+            None,
+            5,
+        ));
+        let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(ed)));
+        let start = Instant::now();
+        let store = Store::open(Arc::clone(&disks[0])).expect("the object store opens");
+        let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
+        let objects = Arc::new(
+            Objects::open_unreplayed(
+                Arc::clone(&ledger),
+                name("/bench"),
+                Arc::clone(&signer),
+                own,
+            )
+            .expect("the objects open"),
+        );
+        let sources: Vec<Arc<dyn RevocationSource>> =
+            vec![Arc::new(ContextRevocations::new(Arc::clone(&keyring)))];
+        let trust = Arc::new(ValidatorTrust::new(Arc::clone(&validator), key, now_ms));
+        let policy = Arc::new(
+            Policy::open(
+                Arc::clone(&objects),
+                Arc::clone(&disks[1]),
+                trust as Arc<dyn Trust>,
+                sources,
+            )
+            .await
+            .expect("the policy opens"),
+        );
+        let policy_opened = start.elapsed();
+        let (oid, p) = m2_collection();
+        let claim = ledger
+            .claim(objects.key_digest(), &p.pid, [0; 16])
+            .await
+            .expect("the stream is claimed");
+        if create {
+            let body = PolicyBody {
+                scope: vec![Name::root()],
+                ..PolicyBody::default()
+            };
+            policy
+                .create(&claim, oid, body)
+                .await
+                .expect("the policy is created");
+        }
+        let cancel = CancellationToken::new();
+        let lifetime = Duration::from_secs(2);
+        let start = Instant::now();
+        let notices = ndn_notice::Notices::open(
+            Arc::clone(&policy),
+            Arc::clone(&objects),
+            signer,
+            validator,
+            Net::new(engine.app_node(cancel.child_token()), lifetime),
+            engine.app_face(cancel.child_token()).connection,
+            Arc::clone(&disks[2]),
+            Arc::new(Held),
+            device.clone(),
+            ndn_notice::Config::default(),
+        )
+        .await
+        .expect("the notices open");
+        notices.join(&p).await.expect("the collection is joined");
+        let opened = (policy_opened, start.elapsed());
+        let app = engine.app_node(cancel.child_token());
+        let mut guards = Vec::new();
+        for word in [b"ntc".as_slice(), b"held"] {
+            let prefix = device
+                .clone()
+                .append_component(NameComponent::keyword(Bytes::copy_from_slice(word)));
+            let me = Arc::clone(&notices);
+            let guard = app
+                .serve(prefix, move |interest, responder| {
+                    let answer = me.answer(&interest);
+                    async move {
+                        if let Some(wire) = answer {
+                            let _ = responder.respond_bytes(wire).await;
+                        }
+                    }
+                })
+                .await
+                .expect("the prefix is served");
+            guards.push(guard);
+        }
+        let (net, all, until) = (
+            Net::new(engine.app_node(cancel.child_token()), lifetime),
+            objects.store().clone(),
+            cancel.child_token(),
+        );
+        tokio::spawn(async move {
+            net.serve(all, &name("/bench"), until)
+                .await
+                .expect("the person's name is served");
+        });
+        Follower {
+            objects,
+            policy,
+            notices,
+            keyring,
+            claim,
+            opened,
+            cancel,
+            _answering: (app, guards),
+        }
+    }
+
+    /// Write version `i` of 100 octets, an object of its own.
+    async fn write(&self, pv: &ndn_object::VersionName, i: u64) -> Name {
+        let oid = Oid {
+            root: ObjectRoot::derived(&name("/bench"), &i.to_be_bytes()),
+            readable: Vec::new(),
+        };
+        let pid = oid.pid();
+        self.objects
+            .put(Draft {
+                oid: Some(oid),
+                kind: KIND_DATA_MIN,
+                parents: Vec::new(),
+                policy: Some(pv.clone()),
+                claim: self.claim.clone(),
+                value: Value::Plain(octets(i, 100)),
+            })
+            .await
+            .expect("put");
+        pid
+    }
+
+    async fn head(&self) -> ndn_object::VersionName {
+        let heads = self.policy.policy_heads(&m2_collection().1).await;
+        heads.expect("the policy's heads").remove(0)
+    }
+
+    async fn close(self) {
+        self.notices.close().await.expect("the notices close");
+        self.cancel.cancel();
+        drop(self);
+        // Its tasks end, and with them the last hold on its store.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A forwarder that hands every Interest under `/bench` to every device on it.
+async fn forwarder() -> (ForwarderEngine, ndn_app::ShutdownHandle) {
+    let built = EngineBuilder::new(Default::default()).build().await;
+    let (engine, shutdown) = built.expect("a forwarder");
+    engine.strategy_table().insert(
+        &name("/bench"),
+        Arc::new(ndn_strategy::MulticastStrategy::new()) as Arc<dyn ndn_strategy::ErasedStrategy>,
+    );
+    ndn_namespace::sync_group::carry(&engine, &name("/bench"));
+    (engine, shutdown)
+}
+
+/// `m2`'s rows of one store: a line and what it took.
+async fn m2(
+    versions: u64,
+    open: impl Fn(&str) -> Arc<dyn DataStore>,
+    out: &mut Vec<(String, Duration)>,
+) {
+    let (engine, _shutdown) = forwarder().await;
+    let disks = ["m2-objects", "m2-policy", "m2-notices"].map(&open);
+    let a = Follower::open(&engine, ("d", 7), &disks, true).await;
+    let (_, p) = m2_collection();
+    let pv = a.head().await;
+    let start = Instant::now();
+    for i in 0..versions {
+        a.write(&pv, i).await;
+        if i % 64 == 63 {
+            // Let the notices go on beside the writes, as an app's own pauses do.
+            tokio::task::yield_now().await;
+        }
+    }
+    a.notices.announced(&p).await.expect("announced");
+    let took = start.elapsed();
+    out.push((format!("write and announce {versions}"), took));
+    // Nobody else judges from here on.
+    a.notices.close().await.expect("the notices close");
+    a.policy.refresh().await.expect("judged");
+
+    let began = a.policy.fetching();
+    assert!(a.policy.refreshed(&p.owner, &began, 1));
+    let (_, mut body) = a.policy.merge_base(&p).await.expect("a base");
+    body.writers.push(name("/other"));
+    a.policy.change(&a.claim, &p, body).await.expect("changed");
+    let start = Instant::now();
+    a.policy.refresh().await.expect("judged");
+    out.push(("judge all after a change".into(), start.elapsed()));
+    let held = a.keyring.held(&p.owner).expect("the context");
+    a.keyring
+        .adopt_update_from(&held, Arc::new(bench_context(2)))
+        .expect("version 2 is adopted");
+    let start = Instant::now();
+    a.policy.refresh().await.expect("judged");
+    out.push(("judge all after a new context".into(), start.elapsed()));
+    a.close().await;
+
+    let a = Follower::open(&engine, ("d", 7), &disks, false).await;
+    out.push(("open the store and the policy".into(), a.opened.0));
+    out.push(("open the notices and join".into(), a.opened.1));
+    a.close().await;
+}
+
+fn print_m2(store: &str, rows: &mut Vec<(String, Duration)>) {
+    for (what, took) in rows.drain(..) {
+        println!("| {store} | {what} | {:.2} |", took.as_secs_f64() * 1e3);
+    }
+}
+
+/// How long a peer may take before the measurement is given up.
+const PEER_MAX: Duration = Duration::from_secs(30);
+
+/// From a `put` on one device to the other one knowing, `ndn-notice` and heap in turn.
+async fn m2_peers(open: impl Fn(&str) -> Arc<dyn DataStore>, out: &mut Vec<(String, Duration)>) {
+    let (engine, _shutdown) = forwarder().await;
+    let (heaps_engine, _heaps_shutdown) = forwarder().await;
+    let a = ["a-objects", "a-policy", "a-notices"].map(&open);
+    let b = ["b-objects", "b-policy", "b-notices"].map(&open);
+    let a = Follower::open(&engine, ("d", 7), &a, true).await;
+    let b = Follower::open(&engine, ("e", 8), &b, false).await;
+    let pv = a.head().await;
+    let (_nodes, from, to) = heap_pair(&heaps_engine, open("a-heap"), open("b-heap")).await;
+    b.notices.take_changed();
+    let (mut ours, mut heaps) = (Vec::new(), Vec::new());
+    for i in 0..100 {
+        let start = Instant::now();
+        let pid = a.write(&pv, i).await;
+        loop {
+            match b.notices.take_changed() {
+                ndn_notice::Changed::These(v) if !v.iter().any(|(_, o)| *o == pid) => {}
+                _ => break,
+            }
+            assert!(
+                start.elapsed() < PEER_MAX,
+                "write {i} never reached the peer: {:?}; the writer: {:?}",
+                b.notices.status(&m2_collection().1),
+                a.notices.status(&m2_collection().1),
+            );
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        ours.push(start.elapsed());
+        let path = name("/p").append(i.to_be_bytes());
+        let start = Instant::now();
+        let opts = PutOptions {
+            durable: Some(false),
+            ..PutOptions::default()
+        };
+        from.put(&path, octets(i, 100), opts).await.expect("put");
+        while to.kept(&path).await.expect("kept").is_none() {
+            assert!(
+                start.elapsed() < PEER_MAX,
+                "heap's write {i} never reached the peer"
+            );
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        heaps.push(start.elapsed());
+    }
+    for (what, mut v) in [("notices put to peer", ours), ("heap put to peer", heaps)] {
+        v.sort();
+        out.push((format!("{what}, median"), quantile(&v, 0.5)));
+        out.push((format!("{what}, p99"), quantile(&v, 0.99)));
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// Two heap nodes of `/bench` on `engine` with one public space; they run while they are held.
+async fn heap_pair(
+    engine: &ForwarderEngine,
+    a: Arc<dyn DataStore>,
+    b: Arc<dyn DataStore>,
+) -> (Vec<ndn_heap::Node>, Heap, Heap) {
+    let ns = name("/bench");
+    let root = SecurityManager::new();
+    let root_key = root
+        .generate_ed25519(ns.clone().append("KEY").append("root"))
+        .expect("a root key");
+    let public = |m: &SecurityManager, k: &Name| {
+        m.get_signer_sync(k)
+            .expect("the key")
+            .public_key()
+            .expect("Ed25519")
+    };
+    let anchor = root
+        .issue_self_signed(&root_key, public(&root, &root_key), u64::MAX)
+        .expect("the anchor");
+    let mut devices = Vec::new();
+    for d in ["/bench/heap-a", "/bench/heap-b"] {
+        let device = name(d);
+        let keys = Arc::new(SecurityManager::new());
+        let key = keys
+            .generate_ed25519(device.clone().append("KEY").append("1"))
+            .expect("a device key");
+        let cert = root
+            .certify(&key, public(&keys, &key), &root_key, 365 * 24 * 3600 * 1000)
+            .await
+            .expect("the device certified");
+        devices.push((device, keys, cert));
+    }
+    let certs: Vec<Certificate> = devices.iter().map(|(_, _, c)| c.clone()).collect();
+    let mut nodes = Vec::new();
+    for ((device, keys, _), store) in devices.into_iter().zip([a, b]) {
+        let validator = Arc::new(Validator::new(TrustSchema::hierarchical()));
+        let ctx = SignedTrustContext::hierarchical(ns.clone());
+        assert!(ctx.add_anchor(anchor.clone()));
+        validator
+            .adopt_context(Arc::new(ctx))
+            .expect("the context adopted");
+        for c in &certs {
+            validator.cert_cache().insert(c.clone());
+        }
+        let until = CancellationToken::new();
+        let transport = Transport {
+            node: engine.app_node(until.clone()),
+            sync: engine.app_face(until).connection,
+        };
+        let node = ndn_heap::Node::start(transport, device, keys, validator, store, Config::new());
+        nodes.push(node.await.expect("the heap node starts"));
+    }
+    let space = name("/bench/32=data/pair");
+    let share = Share {
+        readers: Readers::Anyone,
+        writers: Vec::new(),
+    };
+    let first = nodes[0].create(&space, share).await.expect("the space");
+    let start = Instant::now();
+    let second = loop {
+        match nodes[1].open(&space).await {
+            Ok(h) => break h,
+            Err(e) => assert!(start.elapsed() < PEER_MAX, "the peer opens no space: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    (nodes, first, second)
+}
+
 fn quantile(sorted: &[Duration], q: f64) -> Duration {
     let i = ((sorted.len() as f64 * q).ceil() as usize).clamp(1, sorted.len()) - 1;
     sorted[i]
@@ -681,6 +1109,7 @@ fn first_line(path: &str, prefix: &str) -> String {
 
 fn main() {
     let mut rounds: usize = 200;
+    let mut versions: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -694,8 +1123,15 @@ fn main() {
                         std::process::exit(2)
                     });
             }
+            "--m2" => {
+                versions = args.next().and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                if versions.is_none() {
+                    eprintln!("--m2 takes a whole number of versions above 0");
+                    std::process::exit(2);
+                }
+            }
             "-h" | "--help" => {
-                println!("usage: store_cost [--rounds N]  (default 200)");
+                println!("usage: store_cost [--rounds N] [--m2 VERSIONS]  (default 200 rounds)");
                 return;
             }
             other => {
@@ -714,6 +1150,31 @@ fn main() {
         .build()
         .expect("a runtime");
     let load_before = first_line("/proc/loadavg", "");
+    if let Some(versions) = versions {
+        println!("m2, {versions} versions of 100 octets in one collection");
+        println!("cpu: {}", first_line("/proc/cpuinfo", "model name"));
+        println!("loadavg before: {load_before}");
+        println!("| store | what | ms |\n|---|---|---:|");
+        for store in ["MemoryStore", "BackendStore(fjall)"] {
+            let open = |which: &str| -> Arc<dyn DataStore> {
+                if store == "MemoryStore" {
+                    return Arc::new(MemoryStore::new());
+                }
+                let at = scratch.join(which);
+                Arc::new(BackendStore::open_fjall(at).expect("a fjall store opens"))
+            };
+            let mut rows = Vec::new();
+            rt.block_on(async {
+                m2(versions, open, &mut rows).await;
+                print_m2(store, &mut rows);
+                m2_peers(open, &mut rows).await;
+                print_m2(store, &mut rows);
+            });
+        }
+        println!("loadavg after: {}", first_line("/proc/loadavg", ""));
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
     let table = rt.block_on(async {
         let memory = |_: &str| -> Arc<dyn DataStore> { Arc::new(MemoryStore::new()) };
         let fjall = |which: &str| -> Arc<dyn DataStore> {

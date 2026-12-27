@@ -138,13 +138,9 @@ pub trait Access: Send + Sync {
     ) -> Result<ListChange, Failure>;
 
     /// `let_go`: `person`'s removal, its cut bounded by `keep` (versions of the person whose
-    /// positions bound what stays), and a list without them, in one policy change.
-    async fn let_go(
-        &self,
-        policy: &Name,
-        person: &Name,
-        keep: &[Name],
-    ) -> Result<ListChange, Failure>;
+    /// positions bound what stays), and a list without them if the policy has one, in one
+    /// policy change: its Name.
+    async fn let_go(&self, policy: &Name, person: &Name, keep: &[Name]) -> Result<Name, Failure>;
 
     /// L3, L4: the packets listed readers lack, wrapped now where their keys resolve.
     async fn wrap_pending(&self, policy: &Name) -> Result<ListChange, Failure>;

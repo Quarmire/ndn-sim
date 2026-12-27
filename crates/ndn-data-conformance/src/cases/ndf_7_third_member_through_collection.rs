@@ -160,7 +160,7 @@ async fn stage_four(
             &[dave_first.clone(), sealed_write.clone()],
         )
         .await?;
-    let after = sealed(w, &*alice_a, &*alice, &gone.policy, &[], "after dave").await?;
+    let after = sealed(w, &*alice_a, &*alice, &gone, &[], "after dave").await?;
     hand_over(w, &*alice_a, &*carol, &owner).await?;
     reads(w, &*carol_a, &*carol, &after, "after dave").await?;
     opens_nothing(w, &*dave_a, &*dave, &*alice_a, &after).await

@@ -315,12 +315,7 @@ impl Access for NewAccess {
             .map_err(refused("change_list"))
     }
 
-    async fn let_go(
-        &self,
-        policy: &Name,
-        person: &Name,
-        keep: &[Name],
-    ) -> Result<ListChange, Failure> {
+    async fn let_go(&self, policy: &Name, person: &Name, keep: &[Name]) -> Result<Name, Failure> {
         let p = Self::policy_of(policy)?;
         let mut upto = Vec::with_capacity(keep.len());
         for v in keep {
@@ -337,7 +332,7 @@ impl Access for NewAccess {
                 &[],
             )
             .await
-            .map(change)
+            .map(|g| g.policy().name().clone())
             .map_err(refused("let_go"))
     }
 

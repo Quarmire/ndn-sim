@@ -6,8 +6,9 @@
 //! older trust context it holds; then she adds Dan on it.
 //!
 //! The guard: the thief's version is a head on the phone, which cannot know better, yet the
-//! phone builds nothing on it: its change is refused until a fresh trust context answers. Once
-//! the revocation is there the change goes through, with Dan and without Mallory.
+//! phone builds nothing on it, and is not kept from its own change either: that one goes below
+//! the thief's, to the version both were made from, with Dan and without Mallory. Once the
+//! revocation is there Mallory is out, and the phone's next change merges what stands.
 //!
 //! Devices: alice's laptop (root device), phone and tablet (the owner).
 
@@ -80,25 +81,30 @@ fn run(w: &World) -> CaseFuture<'_> {
             phone.policy_heads(&pv).await? == [theirs.clone()],
             "before the revocation the thief's version is the phone's only head"
         );
-        match changed(&*phone, &pv, vec![Edit::Add(person("dan"))]).await {
-            Ok(v) => {
-                return Err(Failure::new(format!(
-                    "the phone built {v} on what it holds, unheard of the revocation: members {:?}",
-                    phone.members(&pv).await?
-                )));
-            }
-            Err(e) => ensure!(e.kind_is("RefreshFirst"), "the change failed: {e:?}"),
-        }
+        let mine = changed(&*phone, &pv, vec![Edit::Add(person("dan"))]).await?;
+        let mut heads = phone.policy_heads(&pv).await?;
+        heads.sort();
+        let mut both = vec![theirs.clone(), mine.clone()];
+        both.sort();
+        ensure!(
+            heads == both,
+            "the phone's version was built on the thief's: heads {heads:?}"
+        );
 
         w.spread_all().await?;
         for top in &tops {
             take(w, &*phone, top).await?;
         }
-        changed(&*phone, &pv, vec![Edit::Add(person("dan"))]).await?;
         let m = phone.members(&pv).await?;
         ensure!(
             m.writers.contains(&person("dan")) && !m.writers.contains(&person("mallory")),
-            "after the revocation the phone's members are {m:?}"
+            "once the revocation is there the phone's members are {m:?}"
+        );
+        changed(&*phone, &pv, vec![Edit::Add(person("carol"))]).await?;
+        let m = phone.members(&pv).await?;
+        ensure!(
+            m.writers.contains(&person("dan")) && !m.writers.contains(&person("mallory")),
+            "after the phone's next change its members are {m:?}"
         );
         Ok(())
     })

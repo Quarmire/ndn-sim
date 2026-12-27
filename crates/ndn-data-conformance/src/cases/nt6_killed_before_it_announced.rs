@@ -1,8 +1,9 @@
 //! Notices, nt6 — a writer killed twice between writing and announcing.
 //!
-//! Bob's phone writes and is killed before it announced anything, then again. Started a third
-//! time it announces everything it holds. Carol joins afterwards: she has every write, holds his
-//! notices without a hole, and nobody ever asked for a number that did not exist.
+//! Bob's phone writes and is killed before it announced anything, then again. Then six times it
+//! writes and is killed at any moment of announcing it. Started a last time it announces
+//! everything it holds. Carol joins afterwards: she has every write, holds his notices without a
+//! hole and no two of one number, and nobody ever asked for a number that did not exist.
 //!
 //! The guard: what is stored is announced, whatever happened in between.
 //!
@@ -72,6 +73,18 @@ fn run(w: &World) -> CaseFuture<'_> {
         }
         bob.n.join(&pv).await?;
         bob.n.announced(&pv).await?;
+        for run in 0..6 {
+            for i in 0..3 {
+                let id = format!("k{run}-{i}");
+                all.push(bob.writes(&pv, &id, &[], "announcing").await?);
+            }
+            w.sleep(Duration::from_micros(fastrand::u64(0..4_000)))
+                .await;
+            w.restart_policy(BOB, None).await?;
+            bob = member(w, BOB).await?;
+            bob.n.join(&pv).await?;
+        }
+        bob.n.announced(&pv).await?;
 
         let carol = member(w, Dev(2)).await?;
         carol.follows(w, &pv).await?;
@@ -83,6 +96,8 @@ fn run(w: &World) -> CaseFuture<'_> {
             numbers == (1..=last).collect::<Vec<u64>>(),
             "Carol holds Bob's notices {numbers:?}"
         );
+        let forks = alice.n.forks() + carol.n.forks();
+        ensure!(forks == 0, "{forks} of Bob's numbers were given twice");
         w.sleep(Duration::from_secs(120)).await;
         let ntc = keyword(b"ntc");
         for (n, _) in tap.interests().iter().filter_map(asked) {

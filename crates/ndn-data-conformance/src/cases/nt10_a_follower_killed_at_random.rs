@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ndn_heap::Name;
 
-use super::nt_kit::{member, names};
+use super::nt_kit::{flush, member, names, policy_of};
 use super::po_kit::person;
 use crate::case::{Case, CaseFuture};
 use crate::ensure;
@@ -69,6 +69,13 @@ fn run(w: &World) -> CaseFuture<'_> {
                     had.insert(v.clone());
                 }
             }
+            let gid = ndn_notice::wire::gid_of(&policy_of(&pv)?);
+            let of = bob.n.device();
+            for seq in carol.numbers(&pv, &of)? {
+                had.insert(ndn_notice::Notice::name_of(&of, &gid, seq));
+            }
+            // What a cache answers the relay forwards to nobody, and the tap would not see it.
+            flush(w).await;
             let tap = w.net().tap(&Name::root()).await;
             carol.n.join(&pv).await?;
             if kill % 3 == 0 {

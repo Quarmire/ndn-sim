@@ -162,6 +162,15 @@ pub(super) fn asked(wire: &Bytes) -> Option<(Name, Option<Name>)> {
     Some((bare(&wanted), Some(of)))
 }
 
+/// What the Sync Interests among `seen` say of each device.
+pub(super) fn entries(seen: &[Bytes]) -> Vec<StateEntry> {
+    (seen.iter())
+        .filter_map(|w| Interest::decode(w.clone()).ok())
+        .filter_map(|i| WireDialect::V2.decode_state_vector(i.app_parameters()?))
+        .flatten()
+        .collect()
+}
+
 /// The distinct names asked in `seen`.
 pub(super) fn names(seen: &[Bytes]) -> BTreeSet<Name> {
     seen.iter().filter_map(asked).map(|(n, _)| n).collect()

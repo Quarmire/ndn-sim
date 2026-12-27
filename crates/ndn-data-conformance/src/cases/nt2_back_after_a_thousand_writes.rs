@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ndn_heap::Name;
 
-use super::nt_kit::{LONG, member, names, oid_of};
+use super::nt_kit::{LONG, flush, member, names, oid_of};
 use super::po_kit::person;
 use crate::case::{Case, CaseFuture};
 use crate::ensure;
@@ -84,9 +84,17 @@ fn run(w: &World) -> CaseFuture<'_> {
         alice.gets(w, &new[WRITES - 1..]).await?;
         w.sleep(Duration::from_secs(120)).await;
 
+        // What a cache answers the relay forwards to nobody, and the tap would not see it.
+        flush(w).await;
         let tap = w.net().tap(&person("bob")).await;
         w.net().online(TABLET);
-        let took = tablet.gets_within(w, &new, LONG).await?;
+        let heard = w
+            .until("the tablet hears of them", LONG, || async {
+                Ok(!names(&tap.interests()).is_empty())
+            })
+            .await?;
+        let fetched = tablet.gets_within(w, &new, LONG).await?;
+        let took = heard + fetched;
         w.converged(took);
         let asks = names(&tap.interests());
         for v in &old {
@@ -107,9 +115,15 @@ fn run(w: &World) -> CaseFuture<'_> {
         );
         w.measure("time to catch up", took.as_millis() as u64, "ms");
         if w.net().faults().is_none() {
-            // A round trip over two LAN links takes over 1 ms; up to a period passes unheard.
-            let most = super::nt_kit::PERIOD * 9 + Duration::from_millis(WRITES as u64 / 4);
-            ensure!(took < most, "it took {took:?}, over {most:?}");
+            // Up to eight periods pass unheard. A round trip over two LAN links takes over 1 ms,
+            // so one ask at a time would take over a second.
+            let most = super::nt_kit::PERIOD * 9;
+            ensure!(heard < most, "it heard of them after {heard:?}");
+            let most = Duration::from_millis(WRITES as u64 / 2);
+            ensure!(
+                fetched < most,
+                "it took {fetched:?} for them, over {most:?}"
+            );
         }
         Ok(())
     })

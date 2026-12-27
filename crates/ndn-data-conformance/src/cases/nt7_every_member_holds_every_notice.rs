@@ -2,15 +2,16 @@
 //!
 //! Alice, Bob and Carol write in turn. Bob's phone goes off in the middle, and the others go on.
 //! Every member holds each writer's notices without a hole up to the highest it holds, and Bob's
-//! number stays where he left it; once he is back he has the others' writes and goes on.
+//! number stays where he left it, also after somebody claims a higher one, which no member passes
+//! on; once he is back he has the others' writes and goes on.
 //!
 //! The guard: a number says what a member holds, and only its owner moves it.
 //!
-//! Devices: alice's laptop (the owner), bob's and carol's phones.
+//! Devices: alice's laptop (the owner), bob's and carol's phones, and mallory's, no member.
 
 use std::time::Duration;
 
-use super::nt_kit::{LONG, Member, member};
+use super::nt_kit::{LONG, Member, entries, member, policy_of, shout};
 use super::po_kit::person;
 use crate::case::{Case, CaseFuture, Failure};
 use crate::ensure;
@@ -38,6 +39,7 @@ fn plan() -> Plan {
     p.member("alice", "laptop");
     p.member("bob", "phone");
     p.member("carol", "phone");
+    p.member("mallory", "phone");
     p
 }
 
@@ -91,7 +93,19 @@ fn run(w: &World) -> CaseFuture<'_> {
         for m in [alice, carol] {
             m.gets(w, &later).await?;
         }
+        let policy = policy_of(&pv)?;
+        let claim = [(bob.n.device(), bobs + 5)];
+        shout(&w.net().app_face(Dev(3)), &policy, &claim).await?;
+        // Past the forger's own, on the faulty network too.
+        w.sleep(Duration::from_secs(10)).await;
+        let tap = w.net().tap(&ndn_notice::group_of(&policy)).await;
         w.sleep(Duration::from_secs(600)).await;
+        let said = entries(&tap.interests());
+        ensure!(!said.is_empty(), "no Sync Interest was read");
+        ensure!(
+            (said.iter()).all(|e| e.name != bob.n.device() || e.seq <= bobs),
+            "a member passed on Bob's number as claimed, over {bobs}"
+        );
         for m in [alice, carol] {
             ensure!(
                 whole(m, &pv, bob)? == bobs,

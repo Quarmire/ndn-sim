@@ -3,7 +3,8 @@
 //! What Carol's app reads is `take_changed`: her own write, Bob's, one Bob made while he was
 //! offline, one of Dave's that counts only once Alice's change of the policy is there, and the
 //! withdrawal of Bob's late one when Alice removes him and keeps his first alone. Each is told
-//! once, and nothing beside it.
+//! once, and nothing beside it; the heads read then show the written one, or no longer the
+//! withdrawn.
 //!
 //! The guard: an app that reads the heads of what is told shows what is true, and does no work
 //! for nothing.
@@ -53,8 +54,16 @@ fn plan() -> Plan {
     p
 }
 
-/// `m` is told of exactly `expected` (of the collection's objects, `policy` aside), each once.
-async fn told(w: &World, m: &Member, policy: &Name, expected: &[&Name]) -> Result<(), Failure> {
+/// `m` is told of exactly `expected` (of the collection's objects, `policy` aside), each once,
+/// and once it is, each is a head of its object, or, `gone`, no longer.
+async fn told(
+    w: &World,
+    m: &Member,
+    pv: &Name,
+    expected: &[&Name],
+    gone: bool,
+) -> Result<(), Failure> {
+    let policy = &oid_of(pv)?;
     let mut all: Vec<Name> = Vec::new();
     let mut take = || -> Result<Vec<Name>, Failure> {
         let new =
@@ -71,6 +80,13 @@ async fn told(w: &World, m: &Member, policy: &Name, expected: &[&Name]) -> Resul
     while want.iter().any(|x| !take().is_ok_and(|a| a.contains(x))) {
         ensure!(start.elapsed() < LONG, "not told of all of {want:?}");
         w.sleep(Duration::from_millis(100)).await;
+    }
+    for v in expected {
+        let heads = m.p.heads(pv, v).await?.all;
+        ensure!(
+            heads.contains(v) != gone,
+            "told of {v}, and the heads read are {heads:?}"
+        );
     }
     // Nothing beside, nor once more.
     w.sleep(Duration::from_secs(90)).await;
@@ -95,19 +111,18 @@ fn run(w: &World) -> CaseFuture<'_> {
         for m in [&alice, &bob, &carol, &dave] {
             m.follows(w, &pv).await?;
         }
-        let policy = oid_of(&pv)?;
         carol.n.take_changed();
 
         let own = carol.writes(&pv, "own", &[], "mine").await?;
-        told(w, &carol, &policy, &[&own]).await?;
+        told(w, &carol, &pv, &[&own], false).await?;
         let his = bob.writes(&pv, "his", &[], "bob's").await?;
-        told(w, &carol, &policy, &[&his]).await?;
+        told(w, &carol, &pv, &[&his], false).await?;
         w.net().offline(BOB);
         let late = bob.writes(&pv, "late", &[], "offline").await?;
         w.sleep(Duration::from_secs(60)).await;
-        told(w, &carol, &policy, &[]).await?;
+        told(w, &carol, &pv, &[], false).await?;
         w.net().online(BOB);
-        told(w, &carol, &policy, &[&late]).await?;
+        told(w, &carol, &pv, &[&late], false).await?;
 
         // Dave may write from Alice's change on, which Carol gets after his version.
         let cut = w.net().cut_off(Dev(2), &person("alice")).await;
@@ -116,7 +131,7 @@ fn run(w: &World) -> CaseFuture<'_> {
         let daves = dave.writes(&with, "daves", &[], "dave's").await?;
         w.sleep(Duration::from_secs(30)).await;
         cut.restore();
-        told(w, &carol, &policy, &[&daves]).await?;
+        told(w, &carol, &pv, &[&daves], false).await?;
 
         alice.gets(w, &[his.clone(), late.clone()]).await?;
         changed(
@@ -128,6 +143,6 @@ fn run(w: &World) -> CaseFuture<'_> {
             }],
         )
         .await?;
-        told(w, &carol, &policy, &[&late]).await
+        told(w, &carol, &pv, &[&late], true).await
     })
 }

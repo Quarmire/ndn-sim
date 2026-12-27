@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use ndn_heap::Name;
 use ndn_packet::NameComponent;
 
 use super::nt_kit::{Hand, LONG, absent, asked, flush, keyword, member};
@@ -137,9 +138,18 @@ fn run(w: &World) -> CaseFuture<'_> {
             m.gets(w, &kept).await?;
         }
         flush(w).await;
+        let tap = w.net().tap(&Name::root()).await;
         let erin = member(w, ERIN).await?;
         erin.follows(w, &pv).await?;
         erin.gets(w, &kept).await?;
+        // Every node refuses them by their own names now: members' held copies brought them.
+        let seen = tap.interests();
+        for v in &kept {
+            ensure!(
+                (seen.iter().filter_map(asked)).any(|(n, of)| n == *v && of.is_some()),
+                "nobody was asked for a held copy of {v}"
+            );
+        }
         let m = erin.p.members(&pv).await?;
         ensure!(m.removed.contains(&hers), "to Erin the members are {m:?}");
         Ok(())

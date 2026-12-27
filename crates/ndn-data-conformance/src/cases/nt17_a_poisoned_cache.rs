@@ -1,10 +1,13 @@
 //! Notices, nt17 — the relay's cache is full of forgeries.
 //!
 //! Before Bob's next notice and Alice's next policy version are announced, the relay between all
-//! devices already holds something at both names: Mallory's key signed it as theirs. Carol ends
-//! with the genuine ones all the same.
+//! devices already holds something at both names: Mallory's key signed it as theirs, the policy
+//! version's true content as if by a device of Alice's that nobody knows. Carol ends with the
+//! genuine ones all the same.
 //!
-//! The guard: a cache can cost an ask, not a packet.
+//! The guard: a cache can cost an ask, not a packet. That a copy which must wait ends no round
+//! isn't shown here: Carol's own forwarder drops what no certificate it has vouches for, so such a
+//! copy reaches no app (ndn-notice's nf6 shows it without a forwarder).
 //!
 //! Devices: alice's laptop (the owner), bob's, carol's and mallory's phones.
 
@@ -12,10 +15,12 @@ use std::time::Duration;
 
 use ndn_notice::{Notice, wire::gid_of};
 use ndn_packet::encode::DataBuilder;
+use ndn_packet::{Data, SignatureType};
+use ndn_security::Signer as _;
 
 use super::nt_kit::{absent, member, policy_of};
 use super::po_kit::{changed, person};
-use crate::case::{Case, CaseFuture};
+use crate::case::{Case, CaseFuture, Failure};
 use crate::ensure;
 use crate::feature::Feature;
 use crate::policy::Edit;
@@ -78,8 +83,21 @@ fn run(w: &World) -> CaseFuture<'_> {
         }
         w.net().offline(ALICE);
         let next = changed(&*alice.p, &pv, vec![Edit::Add(person("dave"))]).await?;
-        let forged = DataBuilder::new(next.clone(), b"no policy");
-        let forged = mallory.copied_key_signs(forged).await?;
+        let wire = (alice.p.wire(&next)?).ok_or_else(|| Failure::new("Alice lost her change"))?;
+        let content = (Data::decode(wire).ok())
+            .and_then(|d| d.content().cloned())
+            .ok_or_else(|| Failure::new("her change has no content"))?;
+        let nobody = person("alice")
+            .append("admin")
+            .append("nobody")
+            .append("KEY")
+            .append("1");
+        let key = ndn_security::Ed25519Signer::from_seed(&[0x5a; 32], nobody.clone());
+        let forged = DataBuilder::new(next.clone(), &content).sign_sync(
+            SignatureType::SignatureEd25519,
+            Some(&nobody),
+            |region| key.sign_sync(region).expect("Ed25519 signs"),
+        );
         w.net().poison(&next, forged).await;
         w.net().online(ALICE);
 

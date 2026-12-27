@@ -63,7 +63,9 @@ fn run(w: &World) -> CaseFuture<'_> {
             }
         }
         w.measure("most versions behind", worst as u64, "versions");
-        let most = if faulty { 200 } else { 25 };
+        // On the faulty network five looks in a row may bring nothing: five asks of 4 s and the
+        // pauses of 1 to 16 s after them, at five versions a second.
+        let most = if faulty { (5 * 4 + 31) * 5 } else { 25 };
         ensure!(worst <= most, "Carol was {worst} versions behind");
         carol.gets(w, &vs).await
     })

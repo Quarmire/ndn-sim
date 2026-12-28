@@ -1334,7 +1334,7 @@ impl Common {
 
     /// `node` follows its namespaces' trust contexts to the newest version each has signed (each
     /// version checked against the one it holds: signed by one of its anchors, newer) and
-    /// adopts them, as context sync brings them to a node.
+    /// adopts them, as context sync brings them to a node. It follows only what it holds.
     pub(crate) async fn spread(&self, fabric: &Fabric, node: NodeId) -> anyhow::Result<()> {
         let keyring = Arc::clone(
             fabric
@@ -1352,6 +1352,9 @@ impl Common {
             .map(|(ns, n)| (ns.clone(), n.versions.clone()))
             .collect();
         for (ns, versions) in namespaces {
+            if keyring.held(&ns).is_none() {
+                continue;
+            }
             // One version at a time, each checked against the one held (signed by one of its
             // anchors, newer): how a node follows a recovery's N+1 and N+2.
             loop {

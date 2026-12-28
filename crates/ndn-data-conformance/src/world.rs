@@ -1581,6 +1581,16 @@ impl World {
             .map_err(|e| Failure::new(format!("no live data on device {}: {e:#}", d.0)))
     }
 
+    /// `d`'s codes and joins (`ndn-join` over its writer authority, access and notices), started
+    /// at the first ask and the same handle after, until
+    /// [`restart_policy`](Self::restart_policy).
+    pub async fn joins(&self, d: Dev) -> Result<Arc<dyn crate::join::Joining>, Failure> {
+        self.provider
+            .joins(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no joins on device {}: {e:#}", d.0)))
+    }
+
     /// A copy of what a power cut would leave now of `d`'s writer authority and notices.
     pub async fn policy_image(&self, d: Dev) -> Result<Image, Failure> {
         self.provider

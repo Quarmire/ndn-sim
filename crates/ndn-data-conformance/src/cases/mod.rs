@@ -211,6 +211,10 @@ mod lv_hostile;
 mod lv_kept;
 mod lv_kit;
 mod lv_meeting;
+// Joining by a code (refounding stage 6): `jn1`–`jn12`, `ndf_5`, `ndf_8`.
+mod jn_hostile;
+mod jn_joining;
+mod jn_kit;
 // Notices (refounding stage 5): `nt1`–`nt19` and `ndf_10`.
 mod nt10_a_follower_killed_at_random;
 mod nt11_restored_from_an_old_image;
@@ -504,4 +508,18 @@ pub const CASES: &[Case] = &[
     lv_kept::NDF_1,
     lv_kept::NDF_3,
     lv_kept::NDF_4,
+    jn_joining::JN1,
+    jn_joining::JN2,
+    jn_joining::JN3,
+    jn_hostile::JN4,
+    jn_hostile::JN5,
+    jn_joining::JN6,
+    jn_joining::JN7,
+    jn_joining::JN8,
+    jn_hostile::JN9,
+    jn_hostile::JN10,
+    jn_joining::JN11,
+    jn_hostile::JN12,
+    jn_joining::NDF_5,
+    jn_joining::NDF_8,
 ];

@@ -76,6 +76,8 @@ ndn-access       = { path = "../ndn-rs/crates/app/ndn-access" }
 # ndn-data-conformance: notices of new versions (refounding stage 5).
 ndn-notice       = { path = "../ndn-rs/crates/app/ndn-notice" }
 ndn-channel      = { path = "../ndn-rs/crates/app/ndn-channel" }
+# ndn-data-conformance: joining a collection by a code (refounding stage 6).
+ndn-join         = { path = "../ndn-rs/crates/app/ndn-join" }
 ndn-face-local   = { path = "../ndn-rs/crates/faces/ndn-face-local" }
 # ndn-data-conformance: the libraries a daemon sets a namespace's sync group up with — the
 # trust-context library (its strategy) and the link library (its route over a link).

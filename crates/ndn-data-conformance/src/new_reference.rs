@@ -149,6 +149,8 @@ struct Own {
     notices: BTreeMap<NodeId, Arc<crate::new_notices::NewNotices>>,
     /// Each device's live data (`ndn-channel`), started at the first ask ([`Provider::live`]).
     lives: BTreeMap<NodeId, Arc<crate::new_live::NewLive>>,
+    /// Each device's codes and joins (`ndn-join`), started at the first ask ([`Provider::joins`]).
+    joins: BTreeMap<NodeId, Arc<crate::new_join::NewJoins>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -1235,6 +1237,7 @@ impl Provider for NewReference {
                 | Feature::Access
                 | Feature::Notices
                 | Feature::Live
+                | Feature::Join
         )
     }
 
@@ -1834,6 +1837,49 @@ impl Provider for NewReference {
         Ok(Arc::clone(live) as Arc<dyn crate::live::Live>)
     }
 
+    async fn joins(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::join::Joining>> {
+        let held = |own: &Own| own.joins.get(&device.node).cloned();
+        if let Some(joins) = held(&self.own.lock().expect("the provider's lock")) {
+            return Ok(joins);
+        }
+        self.access(fabric, device).await?;
+        self.notices(fabric, device).await?;
+        let policy = self.started_policy(fabric, device).await?;
+        let (access, notices, listening) = {
+            let own = self.own.lock().expect("the provider's lock");
+            let access = own.accesses.get(&device.node).cloned();
+            let notices = own.notices.get(&device.node).cloned();
+            (access, notices, Arc::clone(&own.listening))
+        };
+        let (versions, person) = (self.common.context_versions(), device.person.clone());
+        let shown = Arc::new(move || {
+            let mut lineage = versions(&person);
+            let context = lineage.pop()?;
+            Some(ndn_join::Anchor { context, lineage })
+        });
+        let started = crate::new_join::NewJoins::attach(
+            policy,
+            access.context("its access was started")?,
+            notices.context("its notices were started")?,
+            fabric
+                .engine_of(device.node)
+                .with_context(|| format!("no engine on node {}", device.node))?,
+            self.common.route(fabric, device.node)?,
+            shown,
+            listening,
+            link_address(device.node)?,
+            device.name(),
+        )
+        .await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        let joins = own.joins.entry(device.node).or_insert(started);
+        Ok(Arc::clone(joins) as Arc<dyn crate::join::Joining>)
+    }
+
     async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
         let policy = self.started_policy(fabric, device).await?;
         Ok(Image::new(policy.disks().image()))
@@ -1860,6 +1906,7 @@ impl Provider for NewReference {
             own.accesses.remove(&device.node);
             own.notices.remove(&device.node);
             own.lives.remove(&device.node);
+            own.joins.remove(&device.node);
         }
         // Its faces close and its notices end before the next run registers the same prefixes.
         tokio::time::sleep(Duration::from_millis(5)).await;

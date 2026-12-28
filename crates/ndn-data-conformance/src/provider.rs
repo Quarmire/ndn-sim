@@ -672,6 +672,18 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("this provider has no live data on {}", device.name())
     }
 
+    /// `device`'s codes and joins (`ndn-join` over its writer authority, access and notices),
+    /// planned with code-3 keys ([`Plan::access`](crate::world::Plan)). Started once; asked again
+    /// it answers the same handle. A provider without it ([`Feature::Join`]) says so.
+    async fn joins(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::join::Joining>> {
+        let _ = fabric;
+        anyhow::bail!("this provider has no codes and joins on {}", device.name())
+    }
+
     /// What a power cut would leave now of `device`'s writer authority and notices.
     async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
         let _ = fabric;

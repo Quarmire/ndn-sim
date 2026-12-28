@@ -82,22 +82,23 @@ impl Signer for DeviceKey {
 }
 
 /// What a device keeps through a restart: its objects, its policy's records, its notices'
-/// records, and its node's suspect marks once made.
+/// records, its codes and joins, and its node's suspect marks once made.
 #[derive(Clone, Default)]
 pub(crate) struct Disks {
     pub objects: Arc<CrashStore>,
     pub policy: Arc<CrashStore>,
     pub notices: Arc<CrashStore>,
+    pub joins: Arc<CrashStore>,
     marks: Option<Arc<SuspectMarks>>,
 }
 
 /// The octets of a device's disks at one moment.
 #[derive(Clone)]
-pub(crate) struct DiskImage([BTreeMap<Name, Bytes>; 3]);
+pub(crate) struct DiskImage([BTreeMap<Name, Bytes>; 4]);
 
 impl Disks {
-    fn each(&self) -> [&CrashStore; 3] {
-        [&self.objects, &self.policy, &self.notices]
+    fn each(&self) -> [&CrashStore; 4] {
+        [&self.objects, &self.policy, &self.notices, &self.joins]
     }
 
     /// What a power cut would leave now.
@@ -112,11 +113,12 @@ impl Disks {
 
     /// The same node's disks, holding `image`.
     pub(crate) fn booted(&self, image: DiskImage) -> Disks {
-        let [objects, policy, notices] = image.0.map(|i| Arc::new(CrashStore::booted(i)));
+        let [objects, policy, notices, joins] = image.0.map(|i| Arc::new(CrashStore::booted(i)));
         Disks {
             objects,
             policy,
             notices,
+            joins,
             marks: self.marks.clone(),
         }
     }

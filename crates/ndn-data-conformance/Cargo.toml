@@ -46,6 +46,8 @@ ndn-notice  = { workspace = true }
 # Live data and one stream of it and of what is kept (stage 6 cases, `new_live`). `test-kit`: a
 # member holding a channel's key forges frames and sessions; off in every shipped build.
 ndn-channel = { workspace = true, features = ["test-kit"] }
+# Joining a collection by a code (stage 6 cases, `new_join`).
+ndn-join    = { workspace = true }
 # A restricted app face and a poisoned relay cache (nt17, nt19).
 ndn-face-local = { workspace = true }
 ndn-store   = { workspace = true }

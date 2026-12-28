@@ -108,6 +108,9 @@ pub enum Feature {
     /// `ndn-channel` (refounding stage 6): live data for the members of a collection, and one
     /// stream of it and of what is kept there (`Provider::live`). Slice 9, as `Policy`.
     Live,
+    /// `ndn-join` (refounding stage 6): a code that lets another person into a collection
+    /// (`Provider::joins`). Slice 9, as `Policy`.
+    Join,
 }
 
 impl Feature {
@@ -139,7 +142,8 @@ impl Feature {
             | Feature::Objects
             | Feature::Policy
             | Feature::Access
-            | Feature::Notices => 9,
+            | Feature::Notices
+            | Feature::Join => 9,
         }
     }
 
@@ -176,6 +180,7 @@ impl Feature {
             Feature::Access => "access per reader",
             Feature::Notices => "notices",
             Feature::Live => "live data",
+            Feature::Join => "joining by a code",
         }
     }
 }

@@ -113,12 +113,13 @@ impl ndn_join::Host for Host {
         &'a self,
         p: &'a PolicyId,
         want: &'a [Name],
+        by: &'a Name,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
             (self.route)(&p.owner);
             let notices = self.notices.inner();
             notices.join(p).await?;
-            notices.want(p, want);
+            notices.want_from(p, want, by);
             Ok(())
         })
     }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use ndn_access::{
-    Changed, LocalOpener, Opened, Reader, Sealed, ValidatorPersonKeys,
+    Changed, HeldPersonKeys, LocalOpener, Opened, Reader, Sealed, ValidatorPersonKeys,
     wire::{KeyName, ListName},
 };
 use ndn_heap::Name;
@@ -83,13 +83,17 @@ impl NewAccess {
             Arc::clone(&objects),
             now_ms,
         ));
+        let held = HeldPersonKeys::new(
+            Arc::clone(&enc),
+            Arc::clone(policy.validator().keyring()),
+            objects.writer().clone(),
+            device_key,
+        );
         let opener = Arc::new(Counting {
             inner: LocalOpener::new(
                 Arc::clone(policy.authority()),
                 Arc::clone(&objects),
-                Arc::clone(&enc),
-                Arc::clone(policy.validator()),
-                device_key,
+                Arc::new(held),
             ),
             unwraps: AtomicU64::new(0),
         });
@@ -99,8 +103,8 @@ impl NewAccess {
             Arc::clone(policy.signer()),
             keys,
             Arc::clone(&opener) as Arc<dyn KeyOpener>,
-        )
-        .map_err(|e| anyhow::anyhow!("open the access: {}", e.why))?;
+            *b"conformance list",
+        );
         let started = Arc::new(NewAccess {
             policy,
             access: Arc::new(access),

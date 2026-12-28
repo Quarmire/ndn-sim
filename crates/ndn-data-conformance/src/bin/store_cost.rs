@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ndn_access::{Admission, LocalOpener, Opened, Sealed, ValidatorPersonKeys};
+use ndn_access::{Admission, HeldPersonKeys, LocalOpener, Opened, Sealed, ValidatorPersonKeys};
 use ndn_app::{AppError, Connection, EngineAppExt, EngineBuilder, ForwarderEngine};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
 use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value};
@@ -384,12 +384,15 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
         Arc::new(LocalOpener::new(
             Arc::clone(&policy),
             Arc::clone(&objects),
-            enc,
-            validator,
-            own_key,
+            Arc::new(HeldPersonKeys::new(
+                enc,
+                Arc::clone(validator.keyring()),
+                objects.writer().clone(),
+                own_key,
+            )),
         )),
-    )
-    .expect("the access opens");
+        [1; 16],
+    );
     let soid = Oid {
         root: ObjectRoot::derived(&name("/bench"), b"sealed policy"),
         readable: Vec::new(),

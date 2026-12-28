@@ -236,7 +236,7 @@ impl NewJoins {
                 Arc::clone(policy.objects()),
                 crate::policy::now_ms,
             )),
-            app: policy.app_node(),
+            app: Arc::new(policy.app_node()),
             records: Arc::clone(&policy.disks().joins) as Arc<dyn DataStore>,
             host: Arc::clone(&host) as Arc<dyn ndn_join::Host>,
             device: device.clone(),

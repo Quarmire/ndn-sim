@@ -1597,6 +1597,7 @@ impl Common {
             old_root: OldRoot::Compromised,
             kept_kits: &[],
             cuts: &[],
+            lost_at: fabric.clock().now_ns() / 1_000_000,
             at: None,
         };
         // As a revocation, a recovery rotates the person's code-3 key, if there is one.

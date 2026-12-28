@@ -16,13 +16,12 @@ use std::time::{Duration, Instant};
 use ndn_access::ValidatorPersonKeys;
 use ndn_app::ForwarderEngine;
 use ndn_heap::Name;
-use ndn_join::{
-    Adoption, Anchor, CodeState, Config, Departure, Grant, Joins, NextStep, Offer, Parts, PolicyId,
-    Refused, Role,
-};
+use ndn_join::{Adoption, Anchor, CodeState, Config, Joins, Offer, Parts, Role};
 use ndn_pair_code::{HintCandidate, HintKind, LinkHint, introduction_prefixes};
-use ndn_refusal::Reason;
+use ndn_policy::PolicyId;
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_signer::BoxFuture;
+use ndn_surface::{Departure, Grant};
 use ndn_sync::DataStore;
 
 use crate::case::Failure;
@@ -176,7 +175,7 @@ impl ndn_join::Host for Host {
     // The relay carries every name to everybody whoever may link: `ndn-link`'s own cases have what
     // a link does with these.
     fn grant(&self, _: &Grant) {}
-    fn revoke_grant(&self, _: &[u8; 32], _: &PolicyId) {}
+    fn revoke_grant(&self, _: &[u8; 32], _: &Name) {}
     fn departure(&self, _: &Departure) {}
 }
 

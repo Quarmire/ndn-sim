@@ -48,6 +48,7 @@ ndn-notice  = { workspace = true }
 ndn-channel = { workspace = true, features = ["test-kit"] }
 # Joining a collection by a code (stage 6 cases, `new_join`).
 ndn-join    = { workspace = true }
+ndn-surface = { workspace = true }
 # A restricted app face and a poisoned relay cache (nt17, nt19).
 ndn-face-local = { workspace = true }
 ndn-store   = { workspace = true }

@@ -1,4 +1,4 @@
-//! `store_cost [--rounds N] [--m2 VERSIONS]` — the store cost table of SHAPES-DATA-CORE §13.2
+//! `store_cost [--rounds N] [--m2 VERSIONS | --acts N]` — the store cost table of SHAPES-DATA-CORE §13.2
 //! and stage 3's `m1` (§13.3 Measurement, §13.2a), or stage 5's `m2` (§13.5) alone: what
 //! `ndn-object` pays per store operation against
 //! `ndn-heap`'s equivalent, on `ndn-sync`'s `MemoryStore` and on its `BackendStore` over fjall
@@ -53,21 +53,26 @@
 //! `Notices::open` and `join`). Then, on two devices of the person on one forwarder, the time
 //! from the start of a `put` to the other device's `take_changed` naming it, against heap's from
 //! `put` to the other node's `kept`, 100 each in turn.
+//!
+//! `--acts N` measures what changes who may read and write, on each store, on N collections one
+//! after another: `Policy::create`, `Access::create_list` for nobody, `Objects::put` of a value
+//! sealed under it, `Access::admit` of one person (who gets that value's key too) and
+//! `Access::let_go` of them; and `admit` and `let_go` on a collection without a list.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ndn_access::{LocalOpener, Opened, Sealed, ValidatorPersonKeys};
+use ndn_access::{Admission, LocalOpener, Opened, Sealed, ValidatorPersonKeys};
 use ndn_app::{AppError, Connection, EngineAppExt, EngineBuilder, ForwarderEngine};
 use ndn_heap::{Config, Heap, Name, PutOptions, Readers, Share, Transport};
 use ndn_object::{Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value};
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{NameComponent, SignatureType};
 use ndn_policy::{
-    ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource, Trust,
-    ValidatorTrust, Verdict,
+    ContextRevocations, CutBound, MarkRevocations, Policy, PolicyBody, PolicyId, RevocationSource,
+    Trust, ValidatorTrust, Verdict,
 };
 use ndn_security::cert_name::{NDNCERT_ISSUER, cert_name};
 use ndn_security::{
@@ -75,7 +80,7 @@ use ndn_security::{
     MemorySuspectStore, SchemaRule, SecurityManager, SignedTrustContext, Signer, SuspectMarks,
     SuspectStore, TrustSchema, Validator, enc_key_name, encode_cert_data, wrap_x25519,
 };
-use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamLedger};
+use ndn_signer::{Claim, LocalSigner, PacketSigner, StreamKey, StreamLedger};
 use ndn_sync::{BackendStore, DataStore, MemoryStore};
 use tokio_util::sync::CancellationToken;
 
@@ -217,6 +222,34 @@ fn certificates(root: &Ed25519Signer, device: &Ed25519Signer) -> (Certificate, C
     (anchor, cert)
 }
 
+/// The trust context of `/guest`, whom `--acts` lets in, and the certificate of its encryption
+/// key.
+async fn guest() -> (SignedTrustContext, Bytes) {
+    let root = Ed25519Signer::from_seed(&[5; 32], name("/guest/KEY/0"));
+    let (anchor, _) = certificates(&root, &device_key());
+    let key = enc_key_name(&name("/guest")).expect("the code-3 key Name");
+    let public = ndn_security::RecipientKey::from_bytes([9; 32]).public();
+    let now_ns = now_ms() * 1_000_000;
+    let cert = encode_cert_data(
+        &cert_name(&key, NDNCERT_ISSUER, now_ms()),
+        &wrap_x25519(&public),
+        &root,
+        now_ns,
+        now_ns + 365 * 24 * 3600 * 1_000_000_000,
+    )
+    .await
+    .expect("the code-3 certificate");
+    let mut schema = TrustSchema::new();
+    schema.add_rule(SchemaRule::parse("/<p>/<**r> => /<p>/KEY/<k>").expect("a schema rule"));
+    let ctx = SignedTrustContext::hierarchical(name("/guest"))
+        .with_version(1)
+        .schema_authoritative()
+        .with_key_role(KeyRole::PERSON_ENCRYPTION, key);
+    assert!(ctx.add_anchor(anchor));
+    ctx.set_schema(schema);
+    (ctx, cert)
+}
+
 async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path) -> Judged {
     let root = Ed25519Signer::from_seed(&[3; 32], name("/bench/KEY/0"));
     let ed = device_key();
@@ -254,6 +287,10 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
     keyring
         .adopt(Arc::new(ctx))
         .expect("the context is adopted");
+    let (guests, guest_cert) = guest().await;
+    keyring
+        .adopt(Arc::new(guests))
+        .expect("the guest's context is adopted");
     let certs = Arc::new(CertCache::new());
     certs.insert(cert);
     let validator = Arc::new(Validator::with_keyring(
@@ -272,9 +309,9 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
         .attach_suspect_marks(Arc::clone(&marks))
         .expect("the marks attached");
     let store = Store::open(ds).expect("the object store opens");
-    store
-        .insert(enc_cert)
-        .expect("the code-3 certificate is held");
+    for c in [enc_cert, guest_cert] {
+        store.insert(c).expect("the code-3 certificate is held");
+    }
     let ledger = Arc::new(LocalLedger::open(store, &[own]).expect("the ledger opens"));
     let own_key = ed.key_name().clone();
     let objects = Arc::new(
@@ -392,6 +429,97 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
         access,
         spv,
         sclaim,
+    }
+}
+
+impl Judged {
+    /// A new collection of this person's, and a claim on its stream.
+    async fn collection(&self, id: &str, out: &mut Samples) -> (PolicyId, Claim) {
+        let oid = Oid {
+            root: ObjectRoot::derived(&name("/bench"), id.as_bytes()),
+            readable: Vec::new(),
+        };
+        let claim = (self.objects.ledger())
+            .claim(self.objects.key_digest(), &oid.pid(), [0; 16])
+            .await
+            .expect("the stream is claimed");
+        let body = PolicyBody {
+            scope: vec![Name::root()],
+            ..PolicyBody::default()
+        };
+        let start = Instant::now();
+        let p = self.policy.create(&claim, oid, body).await;
+        out.push(("create".into(), start.elapsed()));
+        (p.expect("the policy is created"), claim)
+    }
+
+    /// One round of `--acts`.
+    async fn acts(&self, n: u64, out: &mut Samples) {
+        let guest = Admission {
+            person: name("/guest"),
+            write: true,
+            readmit: Vec::new(),
+        };
+        // The guest wrote nothing: a stream nobody has.
+        let bound = |p: &PolicyId| CutBound {
+            held_before_ms: None,
+            upto: vec![(
+                StreamKey {
+                    key_digest: [0; 32],
+                    pid: p.pid.clone(),
+                    lane: 0,
+                },
+                0,
+            )],
+        };
+        let (p, _) = self.collection(&format!("plain {n}"), out).await;
+        let start = Instant::now();
+        let a = self.access.admit(&p, &guest).await;
+        out.push(("admit, no list".into(), start.elapsed()));
+        a.expect("let in");
+        let start = Instant::now();
+        let g = (self.access)
+            .let_go(&p, &guest.person, bound(&p), &[])
+            .await;
+        out.push(("let_go, no list".into(), start.elapsed()));
+        g.expect("let go");
+
+        let (p, claim) = self.collection(&format!("sealed {n}"), out).await;
+        let start = Instant::now();
+        let c = self.access.create_list(&p, Vec::new()).await;
+        out.push(("create_list".into(), start.elapsed()));
+        let pv = c.expect("the list").policy;
+        let root = self.objects.reserve_sealed_root().expect("a root");
+        let sealed = self.access.seal(&pv, root, b"a value").await;
+        let Ok(Sealed::Value(value)) = sealed else {
+            panic!("not sealed: {sealed:?}");
+        };
+        let start = Instant::now();
+        let v = self.objects.put(Draft {
+            oid: Some(Oid {
+                root,
+                readable: Vec::new(),
+            }),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            policy: Some(pv),
+            path: None,
+            claim,
+            value,
+        });
+        v.await.expect("the sealed put");
+        out.push(("put".into(), start.elapsed()));
+        self.policy.refresh().await.expect("judged");
+        let start = Instant::now();
+        let a = self.access.admit(&p, &guest).await;
+        out.push(("admit".into(), start.elapsed()));
+        assert!(a.expect("let in").pending.is_empty(), "with a key");
+        let start = Instant::now();
+        let g = (self.access)
+            .let_go(&p, &guest.person, bound(&p), &[])
+            .await;
+        out.push(("let_go".into(), start.elapsed()));
+        g.expect("let go");
     }
 }
 
@@ -1116,6 +1244,7 @@ fn first_line(path: &str, prefix: &str) -> String {
 fn main() {
     let mut rounds: usize = 200;
     let mut versions: Option<u64> = None;
+    let mut acts: Option<u64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1136,8 +1265,17 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+            "--acts" => {
+                acts = args.next().and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                if acts.is_none() {
+                    eprintln!("--acts takes a whole number of collections above 0");
+                    std::process::exit(2);
+                }
+            }
             "-h" | "--help" => {
-                println!("usage: store_cost [--rounds N] [--m2 VERSIONS]  (default 200 rounds)");
+                println!(
+                    "usage: store_cost [--rounds N] [--m2 VERSIONS | --acts N]  (default 200 rounds)"
+                );
                 return;
             }
             other => {
@@ -1176,6 +1314,44 @@ fn main() {
                 m2_peers(open, &mut rows).await;
                 print_m2(store, &mut rows);
             });
+        }
+        println!("loadavg after: {}", first_line("/proc/loadavg", ""));
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
+    if let Some(n) = acts {
+        println!("who may read and write, {n} collections");
+        println!("cpu: {}", first_line("/proc/cpuinfo", "model name"));
+        println!("loadavg before: {load_before}");
+        println!("| store | act | median µs | p99 µs |\n|---|---|---:|---:|");
+        for store in ["MemoryStore", "BackendStore(fjall)"] {
+            let open = |which: &str| -> Arc<dyn DataStore> {
+                if store == "MemoryStore" {
+                    return Arc::new(MemoryStore::new());
+                }
+                let at = scratch.join(which);
+                Arc::new(BackendStore::open_fjall(at).expect("a fjall store opens"))
+            };
+            let mut acts: Vec<(String, Vec<Duration>)> = Vec::new();
+            rt.block_on(async {
+                let pib = scratch.join(format!("pib-{}", store.len()));
+                let j = judged(open("objects"), open("records"), &pib).await;
+                for i in 0..n {
+                    let mut round = Vec::new();
+                    j.acts(i, &mut round).await;
+                    for (what, took) in round {
+                        match acts.iter_mut().find(|(w, _)| *w == what) {
+                            Some((_, v)) => v.push(took),
+                            None => acts.push((what, vec![took])),
+                        }
+                    }
+                }
+            });
+            for (what, mut v) in acts {
+                v.sort();
+                let us = |q: f64| quantile(&v, q).as_secs_f64() * 1e6;
+                println!("| {store} | {what} | {:.0} | {:.0} |", us(0.5), us(0.99));
+            }
         }
         println!("loadavg after: {}", first_line("/proc/loadavg", ""));
         let _ = std::fs::remove_dir_all(&scratch);

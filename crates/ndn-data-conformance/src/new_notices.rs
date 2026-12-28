@@ -163,6 +163,10 @@ pub(crate) struct NewNotices {
 }
 
 impl NewNotices {
+    /// The device's `ndn-notice`.
+    pub(crate) fn inner(&self) -> &Arc<ndn_notice::Notices> {
+        &self.notices
+    }
     /// `ndn-notice` over `policy`'s device `device`.
     pub(crate) async fn attach(
         policy: Arc<NewPolicy>,

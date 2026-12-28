@@ -205,6 +205,12 @@ mod n2_members_read_each_other;
 mod ndf_2_two_heads_one_winner;
 mod ndf_6_members_and_withdrawal;
 mod ndf_7_third_member_through_collection;
+// Live data (refounding stage 6): `ch1`–`ch26`, `ndf_1`, `ndf_3`, `ndf_4`.
+mod lv_changes;
+mod lv_hostile;
+mod lv_kept;
+mod lv_kit;
+mod lv_meeting;
 // Notices (refounding stage 5): `nt1`–`nt19` and `ndf_10`.
 mod nt10_a_follower_killed_at_random;
 mod nt11_restored_from_an_old_image;
@@ -469,4 +475,33 @@ pub const CASES: &[Case] = &[
     nt18_covering_vectors_for_ever::CASE,
     nt19_a_restricted_app_hears_nothing::CASE,
     nt15_told_once_of_each_change::NDF_10,
+    lv_meeting::CH1,
+    lv_meeting::CH2,
+    lv_meeting::CH3,
+    lv_meeting::CH4,
+    lv_changes::CH5,
+    lv_changes::CH6,
+    lv_changes::CH7,
+    lv_changes::CH8,
+    lv_changes::CH9,
+    lv_changes::CH10,
+    lv_meeting::CH11,
+    lv_changes::CH12,
+    lv_meeting::CH13,
+    lv_hostile::CH14,
+    lv_meeting::CH15,
+    lv_meeting::CH16,
+    lv_kept::CH17,
+    lv_kept::CH18,
+    lv_hostile::CH19,
+    lv_hostile::CH20,
+    lv_hostile::CH21,
+    lv_hostile::CH22,
+    lv_hostile::CH23,
+    lv_kept::CH24,
+    lv_hostile::CH25,
+    lv_changes::CH26,
+    lv_kept::NDF_1,
+    lv_kept::NDF_3,
+    lv_kept::NDF_4,
 ];

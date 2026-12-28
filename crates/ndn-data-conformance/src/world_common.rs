@@ -1596,8 +1596,11 @@ impl Common {
             cuts: &[],
             at: None,
         };
+        // As a revocation, a recovery rotates the person's code-3 key, if there is one.
+        let rotation = self.enc_rotation(by).await?;
+        let enc = rotation.as_ref().map(|(r, _)| r);
         // N+1 by the kit, N+2 by the new root.
-        let recovery = ndn_cert::recovery_version(kit.as_ref(), &held, &plan, None).await?;
+        let recovery = ndn_cert::recovery_version(kit.as_ref(), &held, &plan, enc).await?;
         let reissued = ndn_cert::reissue_version(new_root.as_ref(), &recovery.bump.data).await?;
         // Every key revoked with a cut is certified again by the new root, so its versions in
         // the cut keep a chain to an anchor once the old root is revoked.
@@ -1626,7 +1629,11 @@ impl Common {
             };
             self.adopt_cert(fabric, &device, issued).await?;
         }
-        self.spread(fabric, by.node).await
+        self.spread(fabric, by.node).await?;
+        if let Some((_, new)) = rotation {
+            self.grant_rotated(by, &[], new)?;
+        }
+        Ok(())
     }
 
     /// `device`'s node fetches now, fresh, the packet answering `prefix` (CanBePrefix), and from

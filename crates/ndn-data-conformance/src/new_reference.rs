@@ -147,6 +147,8 @@ struct Own {
     accesses: BTreeMap<NodeId, Arc<crate::new_access::NewAccess>>,
     /// Each device's notices (`ndn-notice`), started at the first ask ([`Provider::notices`]).
     notices: BTreeMap<NodeId, Arc<crate::new_notices::NewNotices>>,
+    /// Each device's live data (`ndn-channel`), started at the first ask ([`Provider::live`]).
+    lives: BTreeMap<NodeId, Arc<crate::new_live::NewLive>>,
 }
 
 /// `ndn-heap`'s [`Node`] as a conformance provider.
@@ -1232,6 +1234,7 @@ impl Provider for NewReference {
                 | Feature::Policy
                 | Feature::Access
                 | Feature::Notices
+                | Feature::Live
         )
     }
 
@@ -1800,6 +1803,37 @@ impl Provider for NewReference {
         Ok(Arc::clone(notices) as Arc<dyn crate::notices::Notices>)
     }
 
+    async fn live(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn crate::live::Live>> {
+        let held = |own: &Own| own.lives.get(&device.node).cloned();
+        if let Some(live) = held(&self.own.lock().expect("the provider's lock")) {
+            return Ok(live);
+        }
+        self.access(fabric, device).await?;
+        self.notices(fabric, device).await?;
+        let policy = self.started_policy(fabric, device).await?;
+        let (access, notices) = {
+            let own = self.own.lock().expect("the provider's lock");
+            let access = own.accesses.get(&device.node).cloned();
+            let notices = own.notices.get(&device.node).cloned();
+            (access, notices)
+        };
+        let started = crate::new_live::NewLive::attach(
+            policy,
+            access.context("its access was started")?,
+            notices.context("its notices were started")?,
+            device.name(),
+            crate::world_common::device_key(&device.name()),
+        )
+        .await?;
+        let mut own = self.own.lock().expect("the provider's lock");
+        let live = own.lives.entry(device.node).or_insert(started);
+        Ok(Arc::clone(live) as Arc<dyn crate::live::Live>)
+    }
+
     async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
         let policy = self.started_policy(fabric, device).await?;
         Ok(Image::new(policy.disks().image()))
@@ -1825,6 +1859,7 @@ impl Provider for NewReference {
             own.policies.remove(&device.node);
             own.accesses.remove(&device.node);
             own.notices.remove(&device.node);
+            own.lives.remove(&device.node);
         }
         // Its faces close and its notices end before the next run registers the same prefixes.
         tokio::time::sleep(Duration::from_millis(5)).await;

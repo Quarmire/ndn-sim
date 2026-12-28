@@ -43,6 +43,9 @@ ndn-policy  = { workspace = true }
 ndn-access  = { workspace = true }
 # Announcing and following a collection (stage 5 cases, `new_notices`).
 ndn-notice  = { workspace = true }
+# Live data and one stream of it and of what is kept (stage 6 cases, `new_live`). `test-kit`: a
+# member holding a channel's key forges frames and sessions; off in every shipped build.
+ndn-channel = { workspace = true, features = ["test-kit"] }
 # A restricted app face and a poisoned relay cache (nt17, nt19).
 ndn-face-local = { workspace = true }
 ndn-store   = { workspace = true }

@@ -105,6 +105,9 @@ pub enum Feature {
     /// in each collection's sync group and follows the others, over its writer authority
     /// (`Provider::notices`). Slice 9, as `Policy`.
     Notices,
+    /// `ndn-channel` (refounding stage 6): live data for the members of a collection, and one
+    /// stream of it and of what is kept there (`Provider::live`). Slice 9, as `Policy`.
+    Live,
 }
 
 impl Feature {
@@ -132,6 +135,7 @@ impl Feature {
             | Feature::Chain
             | Feature::AttachRecords
             | Feature::PairRecords
+            | Feature::Live
             | Feature::Objects
             | Feature::Policy
             | Feature::Access
@@ -171,6 +175,7 @@ impl Feature {
             Feature::Policy => "writer authority",
             Feature::Access => "access per reader",
             Feature::Notices => "notices",
+            Feature::Live => "live data",
         }
     }
 }

@@ -57,7 +57,7 @@ impl KeyOpener for Counting {
 /// One device's access over `ndn-access`.
 pub(crate) struct NewAccess {
     policy: Arc<NewPolicy>,
-    access: ndn_access::Access,
+    access: Arc<ndn_access::Access>,
     opener: Arc<Counting>,
     enc: Arc<EncKeys>,
     /// The device's Name.
@@ -103,7 +103,7 @@ impl NewAccess {
         .map_err(|e| anyhow::anyhow!("open the access: {}", e.why))?;
         let started = Arc::new(NewAccess {
             policy,
-            access,
+            access: Arc::new(access),
             opener,
             enc,
             device: device.clone(),
@@ -129,6 +129,11 @@ impl NewAccess {
             .await?;
         *started.answering.lock().expect("the answering lock") = Some((app, guard));
         Ok(started)
+    }
+
+    /// The device's `ndn-access`.
+    pub(crate) fn inner(&self) -> &Arc<ndn_access::Access> {
+        &self.access
     }
 
     fn policy_of(policy: &Name) -> Result<PolicyId, Failure> {

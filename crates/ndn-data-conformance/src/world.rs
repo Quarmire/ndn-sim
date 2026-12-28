@@ -1572,6 +1572,15 @@ impl World {
             .map_err(|e| Failure::new(format!("no notices on device {}: {e:#}", d.0)))
     }
 
+    /// `d`'s live data (`ndn-channel` over its writer authority, access and notices), started at
+    /// the first ask and the same handle after, until [`restart_policy`](Self::restart_policy).
+    pub async fn live(&self, d: Dev) -> Result<Arc<dyn crate::live::Live>, Failure> {
+        self.provider
+            .live(&self.net.fabric, self.net.spec(d))
+            .await
+            .map_err(|e| Failure::new(format!("no live data on device {}: {e:#}", d.0)))
+    }
+
     /// A copy of what a power cut would leave now of `d`'s writer authority and notices.
     pub async fn policy_image(&self, d: Dev) -> Result<Image, Failure> {
         self.provider

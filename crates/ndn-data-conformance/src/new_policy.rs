@@ -668,6 +668,7 @@ impl Policy for NewPolicy {
                 kind: KIND_DATA_MIN,
                 parents,
                 policy: Some(pv),
+                path: None,
                 claim,
                 value: Value::Plain(write.value),
             })

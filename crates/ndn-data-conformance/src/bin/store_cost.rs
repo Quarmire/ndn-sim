@@ -176,6 +176,7 @@ async fn stage2(ds: Arc<dyn DataStore>) -> Stage2 {
             kind: 1,
             parents: Vec::new(),
             policy: None,
+            path: None,
             claim: claim.clone(),
             value: Value::Plain(Bytes::from_static(b"cost")),
         })
@@ -462,6 +463,7 @@ impl Subjects {
                 kind: KIND_DATA_MIN,
                 parents: Vec::new(),
                 policy: Some(self.stage2.policy.clone()),
+                path: None,
                 claim: self.stage2.spare.clone(),
                 value: Value::Plain(Bytes::from_static(b"close")),
             })
@@ -485,6 +487,7 @@ impl Subjects {
             kind: KIND_DATA_MIN,
             parents: Vec::new(),
             policy: Some(self.stage2.policy.clone()),
+            path: None,
             claim: self.stage2.claim.clone(),
             value: Value::Plain(octets(self.n, len)),
         };
@@ -503,6 +506,7 @@ impl Subjects {
             kind: KIND_DATA_MIN,
             parents: Vec::new(),
             policy: Some(j.pv.clone()),
+            path: None,
             claim: j.claim.clone(),
             value: Value::Plain(octets(self.n, len)),
         };
@@ -564,6 +568,7 @@ impl Subjects {
                 kind: KIND_DATA_MIN,
                 parents: Vec::new(),
                 policy: Some(j.spv.clone()),
+                path: None,
                 claim: j.sclaim.clone(),
                 value,
             })
@@ -875,6 +880,7 @@ impl Follower {
                 kind: KIND_DATA_MIN,
                 parents: Vec::new(),
                 policy: Some(pv.clone()),
+                path: None,
                 claim: self.claim.clone(),
                 value: Value::Plain(octets(i, 100)),
             })

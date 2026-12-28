@@ -193,6 +193,7 @@ impl NewAccess {
                 kind: KIND_DATA_MIN,
                 parents,
                 policy: Some(pv),
+                path: None,
                 claim,
                 value,
             })
@@ -488,6 +489,7 @@ impl Access for NewAccess {
                 kind: KIND_KEY,
                 parents: Vec::new(),
                 policy: Some(pv),
+                path: None,
                 claim,
                 value: Value::Plain(inline),
             })

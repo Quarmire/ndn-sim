@@ -254,6 +254,7 @@ impl NewObjects {
             kind: d.kind,
             parents,
             policy,
+            path: None,
             claim: Self::claim(run, &pid, d.lane).await?,
             value: Value::Plain(d.value),
         })

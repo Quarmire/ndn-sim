@@ -114,7 +114,7 @@ pub(super) async fn listed(
     Ok(made.policy)
 }
 
-/// `a` seals `text` under `pv` (continuing `parents`), fetching what a first contact wants.
+/// `a` seals `text` under `pv` (continuing `parents`), fetching what that wants.
 pub(super) async fn sealed(
     w: &World,
     a: &dyn Access,

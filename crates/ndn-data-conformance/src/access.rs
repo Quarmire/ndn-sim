@@ -86,7 +86,7 @@ pub struct ReadersRead {
 pub enum SealedWrite {
     /// The version written, by Name.
     Written(Name),
-    /// First contact: fetch these contexts, then write again.
+    /// Fetch these, then write again.
     Unproven(Vec<Name>),
 }
 

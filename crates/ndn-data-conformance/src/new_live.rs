@@ -163,7 +163,6 @@ impl LiveItems for NewItems {
                 Err(Notice::KeptEnded { why }) => {
                     Told::KeptEnded(next_text(why.reason.next()), why.reason.n(), why.why)
                 }
-                other => unreachable!("a stream tells nothing else: {other:?}"),
             });
         }
         told

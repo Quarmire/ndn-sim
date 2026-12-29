@@ -331,7 +331,7 @@ fn ndf_4(w: &World) -> CaseFuture<'_> {
         }
         let over = Bytes::from(vec![7u8; LARGEST + 1]);
         let sent = alice.l.emit(&pv, &path, over, How::Reliable).await;
-        ensure!(refused_as(&sent, "FixRequest", 128), "{sent:?}");
+        ensure!(refused_as(&sent, "FixRequest", 130), "{sent:?}");
         ensure!(
             matches!(&sent, Err(f) if f.detail.contains("too large")),
             "{sent:?}"

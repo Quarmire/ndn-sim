@@ -614,12 +614,12 @@ impl NewPolicy {
         if keyring.held(ns).is_none() {
             let link = ndn_cert::AnchorLink::by_name(ns)
                 .map_err(|e| Failure::new(format!("{ns}: no link by name: {e}")))?;
-            ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link)
+            ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link, None)
                 .await
                 .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
         }
         let began = self.policy.fetching();
-        let answered = ndn_identity::refresh_context_via_engine(&self.engine, keyring, ns)
+        let answered = ndn_identity::refresh_context_via_engine(&self.engine, keyring, ns, None)
             .await
             .map_err(|e| Failure::new(format!("refreshing {ns}'s context: {e}")))?;
         let version = match answered {
@@ -859,7 +859,7 @@ impl Policy for NewPolicy {
                 let node = self.engine.validator();
                 let agents = node.filter(|_| self.service.is_some());
                 let holder = agents.as_ref().unwrap_or(&self.validator).keyring();
-                ndn_identity::adopt_anchor_link_via_engine(&self.engine, holder, &link)
+                ndn_identity::adopt_anchor_link_via_engine(&self.engine, holder, &link, None)
                     .await
                     .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
                 let arrives = async {

@@ -387,7 +387,7 @@ impl Agent for SimAgent {
                 let newest = (self.host.newest)(person);
                 return newest.ok_or_else(|| no(NextStep::RetryLater, "nobody publishes them"));
             }
-            let answered = ndn_identity::refresh_context_via_engine(engine, &keyring, person)
+            let answered = ndn_identity::refresh_context_via_engine(engine, &keyring, person, None)
                 .await
                 .map_err(|e| no(NextStep::RetryLater, e))?;
             Ok(match answered {

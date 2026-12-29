@@ -1737,7 +1737,8 @@ impl Common {
             .with_context(|| format!("node {} has no validator to adopt into", device.node))?;
         // As the daemon adopts a link: the context inline, or fetched by name through the
         // node's engine, whose validator is told to expect it.
-        ndn_identity::adopt_anchor_link_via_engine(&engine, validator.keyring(), &link).await?;
+        let keyring = validator.keyring();
+        ndn_identity::adopt_anchor_link_via_engine(&engine, keyring, &link, None).await?;
         // As a daemon's link library does on the trust event: carry the person's sync group and
         // route it over the link to the hub.
         (self.route(fabric, device.node)?)(&link.namespace);

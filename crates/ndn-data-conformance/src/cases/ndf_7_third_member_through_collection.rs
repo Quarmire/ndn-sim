@@ -51,7 +51,7 @@ const DAVE_KEY: [u8; 32] = [0xd7; 32];
 
 fn plan() -> Plan {
     let mut p = Plan::new();
-    p.access();
+    p.service();
     p.member("alice", "laptop");
     p.member("carol", "phone");
     p.self_certifying_member(DAVE_KEY, "phone");

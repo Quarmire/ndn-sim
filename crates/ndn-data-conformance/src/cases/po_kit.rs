@@ -58,18 +58,20 @@ pub(super) async fn fetched(w: &World, p: &dyn Policy, name: &Name) -> Result<()
 /// an `Unproven` wants, and judges again, until the verdict is `Valid` or `Refused` (or
 /// `Unproven` wanting nothing, a spent budget).
 pub(super) async fn settled(w: &World, p: &dyn Policy, name: &Name) -> Result<Judged, Failure> {
+    let mut wants = Vec::new();
     for _ in 0..ROUNDS {
         match p.judge(name).await {
             Judged::Unproven { want } if !want.is_empty() => {
                 for n in &want {
                     fetched(w, p, n).await?;
                 }
+                wants = want;
             }
             decided => return Ok(decided),
         }
     }
     Err(Failure::new(format!(
-        "{name} is still unproven after {ROUNDS} rounds of fetching what it wants"
+        "{name} is still unproven after {ROUNDS} rounds of fetching what it wants: {wants:?}"
     )))
 }
 

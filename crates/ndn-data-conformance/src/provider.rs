@@ -42,6 +42,9 @@ pub struct DeviceSpec {
     /// certified by the person's first device and granted to the others, each holding it in
     /// its own PIB ([`Plan::access`](crate::world::Plan)).
     pub person_enc: bool,
+    /// Its collections are kept by the real service
+    /// ([`Plan::service`](crate::world::Plan::service)).
+    pub service: bool,
     /// For a self-certifying person (`/user/<hash>`), the Ed25519 secret of its genesis root:
     /// the key `person` is named from (ndn-cert's `GenesisKey`), which signs version 1 of its
     /// trust context. `None` for a person named otherwise.

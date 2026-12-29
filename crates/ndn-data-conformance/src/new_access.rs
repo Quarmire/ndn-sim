@@ -13,6 +13,7 @@ use ndn_access::{
     Changed, HeldPersonKeys, LocalOpener, Opened, Reader, Sealed, ValidatorPersonKeys,
     wire::{KeyName, ListName},
 };
+use ndn_data_service::LetGo;
 use ndn_heap::Name;
 use ndn_object::{
     Draft, Forget, KIND_DATA_MIN, KIND_KEY, KeepPolicy, Oid, Value, VersionName, envelope,
@@ -133,6 +134,61 @@ impl NewAccess {
             .await?;
         *started.answering.lock().expect("the answering lock") = Some((app, guard));
         Ok(started)
+    }
+
+    /// The access of `policy`'s device, which the real service runs; the person's keys there are
+    /// `enc`.
+    pub(crate) fn serviced(
+        policy: Arc<NewPolicy>,
+        enc: Arc<EncKeys>,
+        device: Name,
+    ) -> anyhow::Result<Arc<NewAccess>> {
+        let service = policy
+            .service()
+            .ok_or_else(|| anyhow::anyhow!("no service"))?;
+        let access = service.service.kit().access;
+        let held = HeldPersonKeys::new(
+            Arc::clone(&enc),
+            Arc::clone(policy.validator().keyring()),
+            policy.objects().writer().clone(),
+            crate::policy::Policy::key(&*policy),
+        );
+        let opener = Arc::new(Counting {
+            inner: LocalOpener::new(
+                Arc::clone(policy.authority()),
+                Arc::clone(policy.objects()),
+                Arc::new(held),
+            ),
+            unwraps: AtomicU64::new(0),
+        });
+        Ok(Arc::new(NewAccess {
+            policy,
+            access,
+            opener,
+            enc,
+            device,
+            pending: Mutex::default(),
+            answering: Mutex::default(),
+        }))
+    }
+
+    /// `text` at a path of its own, written as a program of the person's has it written; `None`
+    /// where the collection isn't one the service keeps.
+    async fn saved(&self, p: &PolicyId, text: &[u8]) -> Option<Result<Name, Failure>> {
+        let service = &self.policy.service()?.service;
+        if !service.collections().iter().any(|c| c.id == *p) {
+            return None;
+        }
+        let mut id = [0; 16];
+        id.iter_mut().for_each(|b| *b = fastrand::u8(..));
+        let path = Name::root().append(id);
+        let value = Bytes::copy_from_slice(text);
+        let done = service.put(p, &path, &value, &id, false).await;
+        Some(match done.map_err(refused("put")) {
+            Ok(Some(v)) => Ok(v.name().clone()),
+            Ok(None) => Err(Failure::new("nothing was written")),
+            Err(e) => Err(e),
+        })
     }
 
     /// The device's `ndn-access`.
@@ -327,6 +383,22 @@ impl Access for NewAccess {
 
     async fn let_go(&self, policy: &Name, person: &Name, keep: &[Name]) -> Result<Name, Failure> {
         let p = Self::policy_of(policy)?;
+        if let Some(s) = self.policy.service() {
+            let go = async |agreed| {
+                let done = s.service.let_go(&p, person, None, agreed).await;
+                done.map_err(refused("let_go"))
+            };
+            if let LetGo::WouldLose { lost, .. } = go(None).await?
+                && let LetGo::WouldLose { count, .. } = go(Some(lost)).await?
+            {
+                return Err(Failure::new(format!(
+                    "letting go would lose {count} things"
+                )));
+            }
+            let heads = crate::policy::Policy::policy_heads(&*self.policy, policy).await?;
+            return (heads.into_iter().next())
+                .ok_or_else(|| Failure::new("no rules are in force after a removal"));
+        }
         let mut upto = Vec::with_capacity(keep.len());
         for v in keep {
             upto.push(self.policy.position(&p, v)?);
@@ -351,6 +423,10 @@ impl Access for NewAccess {
         // L3: wrap only to keys of contexts refreshed first (fetched MustBeFresh, adopted).
         let r = self.access.readers(&p).await.map_err(refused("readers"))?;
         for person in r.agreed.iter().chain(&r.confirm).map(|r| &r.person) {
+            if let Some(s) = self.policy.service() {
+                (s.service.refresh(person).await).map_err(refused("refresh"))?;
+                continue;
+            }
             let (began, version) = self.policy.refresh_context(person).await?;
             self.access.refreshed(person, &began, version);
         }
@@ -390,6 +466,12 @@ impl Access for NewAccess {
         plaintext: &[u8],
     ) -> Result<SealedWrite, Failure> {
         let pv = version(policy)?;
+        if parents.is_empty()
+            && lane == 0
+            && let Some(saved) = self.saved(&PolicyId::of(&pv), plaintext).await
+        {
+            return saved.map(SealedWrite::Written);
+        }
         let (root, oid, parents) = self.sealed_target(parents)?;
         let value = match self
             .access
@@ -431,7 +513,8 @@ impl Access for NewAccess {
     }
 
     fn unwraps(&self) -> u64 {
-        self.opener.unwraps.load(Ordering::Relaxed)
+        let of_agent = self.policy.service().map_or(0, |s| s.agent.unwraps());
+        self.opener.unwraps.load(Ordering::Relaxed) + of_agent
     }
 
     async fn sealed_parts(&self, v: &Name) -> Result<(Name, Bytes), Failure> {

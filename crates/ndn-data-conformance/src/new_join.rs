@@ -10,8 +10,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ndn_access::ValidatorPersonKeys;
 use ndn_app::ForwarderEngine;
@@ -29,21 +29,12 @@ use crate::host::Listening;
 use crate::join::{CodeHeld, CodeIs, CodeMade, CodeOffer, JoinedRead, Joining};
 use crate::new_access::NewAccess;
 use crate::new_notices::NewNotices;
-use crate::new_policy::{NewPolicy, next_text, refused};
+use crate::new_policy::{NewPolicy, Serviced, next_text, refused};
+use crate::policy::now_ms;
 use crate::world_common::Route;
 
 /// What a device shows of its own person now.
 pub(crate) type Shown = Arc<dyn Fn() -> Option<Anchor> + Send + Sync>;
-
-/// The clock of codes: it goes with the case's virtual time, so that a case that lets a day pass
-/// sees a code end.
-fn now_ms() -> u64 {
-    static START: LazyLock<(Instant, u64)> =
-        LazyLock::new(|| (Instant::now(), crate::policy::now_ms()));
-    let (at, ms) = *START;
-    let since = tokio::time::Instant::now().into_std();
-    ms + since.saturating_duration_since(at).as_millis() as u64
-}
 
 /// What this stand-in host refuses: `n` is its own.
 fn host_refuses(next: NextStep, why: String) -> Refused {
@@ -182,12 +173,24 @@ impl ndn_join::Host for Host {
 /// One device's codes and joins over `ndn-join`.
 pub(crate) struct NewJoins {
     policy: Arc<NewPolicy>,
-    joins: Arc<Joins>,
-    host: Arc<Host>,
+    /// `None`: the real service has them.
+    own: Option<(Arc<Joins>, Arc<Host>)>,
     device: Name,
 }
 
 impl NewJoins {
+    /// The codes and joins of `policy`'s device `device`, which the real service has.
+    pub(crate) fn serviced(policy: Arc<NewPolicy>, device: Name) -> Arc<NewJoins> {
+        Arc::new(NewJoins {
+            policy,
+            own: None,
+            device,
+        })
+    }
+
+    fn service(&self) -> &Serviced {
+        (self.policy.service()).expect("a device without joins of its own has the service")
+    }
     /// `ndn-join` over what `device` runs on the forwarder `engine`, which lays a person's group
     /// with `route`; the device listens at `at` with its own key.
     #[allow(clippy::too_many_arguments)]
@@ -234,7 +237,7 @@ impl NewJoins {
             keys: Arc::new(ValidatorPersonKeys::new(
                 Arc::clone(policy.validator()),
                 Arc::clone(policy.objects()),
-                crate::policy::now_ms,
+                now_ms,
             )),
             app: Arc::new(policy.app_node()),
             records: Arc::clone(&policy.disks().joins) as Arc<dyn DataStore>,
@@ -255,8 +258,7 @@ impl NewJoins {
         });
         Ok(Arc::new(NewJoins {
             policy,
-            joins,
-            host,
+            own: Some((joins, host)),
             device,
         }))
     }
@@ -275,7 +277,15 @@ impl Joining for NewJoins {
             readmit: offer.readmit,
         };
         let p = NewPolicy::policy_of(policy)?;
-        let code = (self.joins.invite(&p, offer).await).map_err(refused("invite"))?;
+        let code = match &self.own {
+            Some((joins, _)) => joins.invite(&p, offer).await,
+            None => {
+                // What its agent said last has reached it.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                self.service().service.invite(&p, offer).await
+            }
+        }
+        .map_err(refused("invite"))?;
         Ok(CodeMade {
             text: code.text.clone(),
             id: code.id,
@@ -283,11 +293,19 @@ impl Joining for NewJoins {
     }
 
     async fn close_code(&self, id: &[u8; 16]) -> Result<(), Failure> {
-        self.joins.close_code(id).await.map_err(refused("close"))
+        match &self.own {
+            Some((joins, _)) => joins.close_code(id).await,
+            None => self.service().service.close_code(id).await,
+        }
+        .map_err(refused("close"))
     }
 
     fn codes(&self) -> Vec<CodeHeld> {
-        (self.joins.codes().into_iter())
+        let codes = match &self.own {
+            Some((joins, _)) => joins.codes(),
+            None => self.service().service.codes().unwrap_or_default(),
+        };
+        (codes.into_iter())
             .map(|c| CodeHeld {
                 id: c.id,
                 is: match c.state {
@@ -303,7 +321,11 @@ impl Joining for NewJoins {
     }
 
     async fn join(&self, text: &str) -> Result<JoinedRead, Failure> {
-        let j = self.joins.join(text).await.map_err(refused("join"))?;
+        let j = match &self.own {
+            Some((joins, _)) => joins.join(text).await,
+            None => self.service().service.join(text).await,
+        }
+        .map_err(refused("join"))?;
         let heads = self.policy.authority().policy_heads(&j.collection).await;
         let heads = heads.map_err(refused("read the policy"))?;
         let policy = heads
@@ -317,12 +339,18 @@ impl Joining for NewJoins {
     }
 
     fn joined(&self) -> (usize, usize) {
-        let all = self.joins.joined();
+        let all = match &self.own {
+            Some((joins, _)) => joins.joined(),
+            None => self.service().service.joined().unwrap_or_default(),
+        };
         let lacking = all.iter().filter(|j| j.waiting.is_some()).count();
         (all.len(), lacking)
     }
 
     fn has_address(&self, has: bool) {
-        self.host.has_address.store(has, Ordering::Relaxed);
+        match &self.own {
+            Some((_, host)) => host.has_address.store(has, Ordering::Relaxed),
+            None => self.service().agent.has_address(has),
+        }
     }
 }

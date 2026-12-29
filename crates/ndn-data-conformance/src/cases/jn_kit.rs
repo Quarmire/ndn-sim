@@ -35,7 +35,7 @@ impl Who {
 /// A member device of each, in this order. Each device's node knows its own person alone.
 pub(super) fn devices(of: &[(Who, &str)]) -> Plan {
     let mut p = Plan::new();
-    p.access();
+    p.service();
     p.strangers();
     for (who, device) in of {
         p.self_certifying_member([who.0; 32], device);

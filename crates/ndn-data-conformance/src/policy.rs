@@ -13,6 +13,9 @@
 //! node, authenticating through the node's own validator (the trust contexts and certificates the
 //! case's world gives every forwarder) with stage 1c's suspect marks attached.
 
+use std::sync::LazyLock;
+use std::time::Instant;
+
 use bytes::Bytes;
 use ndn_heap::Name;
 
@@ -259,9 +262,15 @@ pub trait Policy: Send + Sync {
     ) -> Result<Bytes, Failure>;
 }
 
-/// The clock every device's validator and marks read (ms since the Unix epoch): the host's.
+/// The clock every device's validator and marks read (ms since the Unix epoch). Both go on in it: the case's virtual time, so that a day a case lets pass is one to its devices
+/// too, and the host's own, so that what follows something is later than it.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let host = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+        .map_or(0, |d| d.as_millis() as u64);
+    let virtually = tokio::time::Instant::now()
+        .into_std()
+        .saturating_duration_since(*START);
+    host + virtually.as_millis() as u64
 }

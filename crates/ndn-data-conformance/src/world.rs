@@ -77,6 +77,8 @@ pub struct Plan {
     person_writes: bool,
     /// Every person has a code-3 key its context lists ([`Plan::access`]).
     person_enc: bool,
+    /// Every device's collections are kept by the real service ([`Plan::service`]).
+    service: bool,
 }
 
 impl Plan {
@@ -184,6 +186,15 @@ impl Plan {
     pub fn access(&mut self) {
         self.policies();
         self.person_enc = true;
+    }
+
+    /// As [`access`](Self::access), and each device's collections are kept by the real service
+    /// (`ndn-data-service`), over an agent of this world, in place of the parts put together for a
+    /// case. What a program asks of the service (following, saving a new value, letting somebody
+    /// go, codes, joining) the case then does through it; the rest it does to the service's parts.
+    pub fn service(&mut self) {
+        self.access();
+        self.service = true;
     }
 
     /// Add `device` of the self-certifying person whose root key is the Ed25519 secret
@@ -299,6 +310,7 @@ impl Net {
                 // The hub is node 0; devices follow in plan order.
                 node: NodeId(i + 1),
                 stranger: plan.strangers,
+                service: plan.service,
                 person_writes: plan.person_writes,
                 person_enc: plan.person_enc,
                 genesis: p.genesis,

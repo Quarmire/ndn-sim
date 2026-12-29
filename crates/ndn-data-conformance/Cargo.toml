@@ -49,6 +49,9 @@ ndn-channel = { workspace = true, features = ["test-kit"] }
 # Joining a collection by a code (stage 6 cases, `new_join`).
 ndn-join    = { workspace = true }
 ndn-surface = { workspace = true }
+# The real service on a device (`new_service`). `test-kit`: the cases look at its parts; off in
+# every shipped build.
+ndn-data-service = { workspace = true, features = ["test-kit"] }
 # A restricted app face and a poisoned relay cache (nt17, nt19).
 ndn-face-local = { workspace = true }
 ndn-store   = { workspace = true }

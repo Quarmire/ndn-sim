@@ -25,6 +25,11 @@
 //! The object cases (`ob1`–`ob10`, `fng1`, `fng2`, `fng4`) drive [`Objects`], `ndn-object`'s
 //! store of Data by full name and its signed versions (SHAPES-DATA-CORE §13.2), on devices that
 //! run no heap layer; the binary `store_cost` sets its store cost against heap's.
+//! The cases of joining (`jn1`–`jn12`, `ndf_5`, `ndf_8`) and `ndf_2`, `ndf_6`, `ndf_7` run on
+//! devices whose collections the real service keeps, `ndn-data-service` over an agent of this world
+//! (`new_service`, [`Plan::service`]). It draws names and secrets of its own, so these cases do not
+//! run the same twice; the devices of the others are put together from the same crates
+//! (`new_policy`, `new_access`, `new_notices`, `new_live`).
 //! The suite once ran on a
 //! second implementation, the `ndn-data` crate; that crate is removed (see
 //! `ndn-rs/docs/specs/history/`) and so are the six cases that only it could run.
@@ -72,6 +77,7 @@ mod new_objects;
 mod new_pair;
 mod new_policy;
 pub mod new_reference;
+mod new_service;
 pub mod notices;
 pub mod objects;
 pub mod pair;

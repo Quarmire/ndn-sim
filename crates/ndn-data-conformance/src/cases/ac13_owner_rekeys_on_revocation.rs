@@ -17,7 +17,8 @@
 //! that list stale until the root re-versions it (L7).
 //!
 //! Devices: alice's desktop (root device), tablet and laptop; bob's phone and tablet; carol's
-//! phone.
+//! phone. They are put together for the case: the real service makes a stale list anew by itself
+//! as soon as it sees one, so on it nobody can be sure to find the root's list stale.
 
 use std::time::Duration;
 

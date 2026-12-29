@@ -188,19 +188,62 @@ impl NewReference {
         device: &DeviceSpec,
         disks: crate::new_policy::Disks,
     ) -> anyhow::Result<Arc<crate::new_policy::NewPolicy>> {
-        let started = crate::new_policy::NewPolicy::attach(
-            fabric,
-            device,
-            self.signer(device)?,
-            self.common.persons(),
-            self.common.newest(),
-            disks,
-        )
-        .await?;
+        let started = if device.service {
+            let host = |me, engine, signer| {
+                Ok(crate::new_service::Host {
+                    me,
+                    engine,
+                    signer,
+                    enc: self.enc_keys(device)?,
+                    versions: self.common.context_versions(),
+                    newest: self.common.newest(),
+                    route: self.common.route(fabric, device.node)?,
+                    shown: self.shown(device),
+                    listening: Arc::clone(&self.own.lock().expect("the provider's lock").listening),
+                    at: link_address(device.node)?,
+                })
+            };
+            let (key, newest) = (self.signer(device)?, self.common.newest());
+            let started =
+                crate::new_policy::NewPolicy::serviced(fabric, device, key, newest, host, disks);
+            let started = started.await?;
+            self.common.hold_enc_certs(Arc::clone(started.objects()))?;
+            started
+        } else {
+            crate::new_policy::NewPolicy::attach(
+                fabric,
+                device,
+                self.signer(device)?,
+                self.common.persons(),
+                self.common.newest(),
+                disks,
+            )
+            .await?
+        };
         let mut own = self.own.lock().expect("the provider's lock");
         Ok(Arc::clone(
             own.policies.entry(device.node).or_insert(started),
         ))
+    }
+
+    /// The person's encryption keys on `device`.
+    fn enc_keys(&self, device: &DeviceSpec) -> anyhow::Result<Arc<ndn_security::EncKeys>> {
+        self.common.enc_keys(&device.name()).with_context(|| {
+            format!(
+                "{} holds no person keys: plan the case with code-3 keys (Plan::access)",
+                device.name()
+            )
+        })
+    }
+
+    /// What `device` shows of its person now.
+    fn shown(&self, device: &DeviceSpec) -> crate::new_join::Shown {
+        let (versions, person) = (self.common.context_versions(), device.person.clone());
+        Arc::new(move || {
+            let mut lineage = versions(&person);
+            let context = lineage.pop()?;
+            Some(ndn_join::Anchor { context, lineage })
+        })
     }
 }
 
@@ -1759,21 +1802,15 @@ impl Provider for NewReference {
         if let Some(access) = held {
             return Ok(access);
         }
-        let enc = self.common.enc_keys(&device.name()).with_context(|| {
-            format!(
-                "{} holds no person keys: plan the case with code-3 keys (Plan::access)",
-                device.name()
-            )
-        })?;
+        let enc = self.enc_keys(device)?;
         let policy = self.started_policy(fabric, device).await?;
-        self.common.hold_enc_certs(Arc::clone(policy.objects()))?;
-        let started = crate::new_access::NewAccess::attach(
-            policy,
-            enc,
-            device.name(),
-            crate::world_common::device_key(&device.name()),
-        )
-        .await?;
+        let started = if device.service {
+            crate::new_access::NewAccess::serviced(policy, enc, device.name())?
+        } else {
+            self.common.hold_enc_certs(Arc::clone(policy.objects()))?;
+            let key = crate::world_common::device_key(&device.name());
+            crate::new_access::NewAccess::attach(policy, enc, device.name(), key).await?
+        };
         let mut own = self.own.lock().expect("the provider's lock");
         let access = own.accesses.entry(device.node).or_insert(started);
         Ok(Arc::clone(access) as Arc<dyn crate::access::Access>)
@@ -1795,12 +1832,14 @@ impl Provider for NewReference {
             return Ok(notices);
         }
         let policy = self.started_policy(fabric, device).await?;
-        let started = crate::new_notices::NewNotices::attach(
-            policy,
-            self.common.context_versions(),
-            device.name(),
-        )
-        .await?;
+        let serviced = crate::new_notices::NewNotices::serviced(Arc::clone(&policy), device.name());
+        let started = match serviced {
+            Some(of_service) => of_service,
+            None => {
+                let versions = self.common.context_versions();
+                crate::new_notices::NewNotices::attach(policy, versions, device.name()).await?
+            }
+        };
         let mut own = self.own.lock().expect("the provider's lock");
         let notices = own.notices.entry(device.node).or_insert(started);
         Ok(Arc::clone(notices) as Arc<dyn crate::notices::Notices>)
@@ -1846,6 +1885,13 @@ impl Provider for NewReference {
         if let Some(joins) = held(&self.own.lock().expect("the provider's lock")) {
             return Ok(joins);
         }
+        if device.service {
+            let policy = self.started_policy(fabric, device).await?;
+            let started = crate::new_join::NewJoins::serviced(policy, device.name());
+            let mut own = self.own.lock().expect("the provider's lock");
+            let joins = own.joins.entry(device.node).or_insert(started);
+            return Ok(Arc::clone(joins) as Arc<dyn crate::join::Joining>);
+        }
         self.access(fabric, device).await?;
         self.notices(fabric, device).await?;
         let policy = self.started_policy(fabric, device).await?;
@@ -1855,12 +1901,7 @@ impl Provider for NewReference {
             let notices = own.notices.get(&device.node).cloned();
             (access, notices, Arc::clone(&own.listening))
         };
-        let (versions, person) = (self.common.context_versions(), device.person.clone());
-        let shown = Arc::new(move || {
-            let mut lineage = versions(&person);
-            let context = lineage.pop()?;
-            Some(ndn_join::Anchor { context, lineage })
-        });
+        let shown = self.shown(device);
         let started = crate::new_join::NewJoins::attach(
             policy,
             access.context("its access was started")?,

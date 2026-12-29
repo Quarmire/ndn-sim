@@ -42,7 +42,7 @@ const DAN: Dev = Dev(3);
 
 fn plan() -> Plan {
     let mut p = Plan::new();
-    p.policies();
+    p.service();
     p.member("alice", "laptop");
     p.member("bob", "phone");
     p.member("carol", "phone");

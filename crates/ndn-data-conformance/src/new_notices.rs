@@ -159,7 +159,7 @@ pub(crate) struct NewNotices {
     notices: Arc<ndn_notice::Notices>,
     device: Name,
     /// The application node answering for the device's notices and held copies.
-    _answering: (ndn_app::Node, Vec<ndn_app::ServeGuard>),
+    _answering: Option<(ndn_app::Node, Vec<ndn_app::ServeGuard>)>,
 }
 
 impl NewNotices {
@@ -230,7 +230,18 @@ impl NewNotices {
             policy,
             notices,
             device,
-            _answering: (app, guards),
+            _answering: Some((app, guards)),
+        }))
+    }
+
+    /// The notices of `policy`'s device `device`, which the real service runs and answers for.
+    pub(crate) fn serviced(policy: Arc<NewPolicy>, device: Name) -> Option<Arc<NewNotices>> {
+        let notices = policy.service()?.service.kit().notices;
+        Some(Arc::new(NewNotices {
+            policy,
+            notices,
+            device,
+            _answering: None,
         }))
     }
 }
@@ -243,7 +254,11 @@ impl Notices for NewNotices {
 
     async fn join(&self, policy: &Name) -> Result<(), Failure> {
         let p = NewPolicy::policy_of(policy)?;
-        self.notices.join(&p).await.map_err(refused("join"))
+        match self.policy.service() {
+            Some(s) => s.service.follow(&p, &[], &self.device).await,
+            None => self.notices.join(&p).await,
+        }
+        .map_err(refused("join"))
     }
 
     async fn announced(&self, policy: &Name) -> Result<(), Failure> {
@@ -278,7 +293,8 @@ impl Notices for NewNotices {
     }
 
     fn take_changed(&self) -> Option<Vec<Name>> {
-        match self.notices.take_changed() {
+        let changed = self.policy.changed();
+        match changed.unwrap_or_else(|| self.notices.take_changed()) {
             Changed::All => None,
             Changed::These(those) => Some(those.into_iter().map(|(_, oid)| oid).collect()),
         }

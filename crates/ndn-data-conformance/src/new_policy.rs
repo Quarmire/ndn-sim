@@ -16,7 +16,9 @@ use std::time::Duration;
 use anyhow::Context;
 use bytes::Bytes;
 use ndn_app::{EngineAppExt, ForwarderEngine};
+use ndn_data_service::{Changes, Me, Service};
 use ndn_heap::Name;
+use ndn_link::{EngineFaces, FaceSink, Route};
 use ndn_object::{
     Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Oid, Store, Value, VersionName, envelope,
 };
@@ -39,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::case::Failure;
 use crate::crash_store::CrashStore;
+use crate::new_service::{Host, SimAgent};
 use crate::policy::{
     Admission, Edit, HeadsRead, Judged, MembersRead, Policy, REASONS, RatifyRead, Write, now_ms,
 };
@@ -90,6 +93,9 @@ pub(crate) struct Disks {
     pub notices: Arc<CrashStore>,
     pub joins: Arc<CrashStore>,
     marks: Option<Arc<SuspectMarks>>,
+    /// The person's agent, when the device's collections are the real service's, which keeps all
+    /// in `objects`.
+    agent: Option<Arc<SimAgent>>,
 }
 
 /// The octets of a device's disks at one moment.
@@ -120,6 +126,7 @@ impl Disks {
             notices,
             joins,
             marks: self.marks.clone(),
+            agent: self.agent.clone(),
         }
     }
 }
@@ -142,6 +149,39 @@ pub(crate) struct NewPolicy {
     newest: Newest,
     /// The lanes it claimed, by (pid, lane).
     claims: Mutex<Vec<(Name, u16, Claim)>>,
+    service: Option<Serviced>,
+}
+
+/// The real service of a device, whose parts the rest of it then is.
+pub(crate) struct Serviced {
+    pub service: Arc<Service>,
+    pub agent: Arc<SimAgent>,
+    /// What changed, for the cases.
+    changes: Changes,
+}
+
+/// The node of `device`, and its link to the hub, which is node 0 of every case's fabric
+/// (`world::Net::start`).
+fn node(
+    fabric: &Fabric,
+    device: &DeviceSpec,
+) -> anyhow::Result<(ForwarderEngine, ndn_transport::FaceId)> {
+    let engine = fabric
+        .engine_of(device.node)
+        .with_context(|| format!("no engine on node {}", device.node))?;
+    let link = fabric
+        .face_between(device.node, NodeId(0))
+        .with_context(|| format!("node {} has no link to the hub", device.node))?;
+    Ok((engine, link))
+}
+
+/// The raw public key of `key`.
+fn public(key: &dyn Signer) -> anyhow::Result<[u8; 32]> {
+    key.public_key()
+        .context("the device's key has no public key")?
+        .as_ref()
+        .try_into()
+        .context("the device's key is not Ed25519")
 }
 
 impl Drop for NewPolicy {
@@ -161,13 +201,7 @@ impl NewPolicy {
         newest: Newest,
         mut disks: Disks,
     ) -> anyhow::Result<Arc<NewPolicy>> {
-        let engine = fabric
-            .engine_of(device.node)
-            .with_context(|| format!("no engine on node {}", device.node))?;
-        // The hub is node 0 of every case's fabric (`world::Net::start`).
-        let link = fabric
-            .face_between(device.node, NodeId(0))
-            .with_context(|| format!("node {} has no link to the hub", device.node))?;
+        let (engine, link) = node(fabric, device)?;
         let validator = engine
             .validator()
             .with_context(|| format!("node {} has no validator", device.node))?;
@@ -189,12 +223,7 @@ impl NewPolicy {
                 marks
             }
         };
-        let own: [u8; 32] = key
-            .public_key()
-            .context("the device's key has no public key")?
-            .as_ref()
-            .try_into()
-            .context("the device's key is not Ed25519")?;
+        let own = public(&*key)?;
         let key_name = key.key_name().clone();
         let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(DeviceKey(key))));
         let store = Store::open(Arc::clone(&disks.objects) as Arc<dyn DataStore>)
@@ -249,11 +278,82 @@ impl NewPolicy {
             disks,
             newest,
             claims: Mutex::new(Vec::new()),
+            service: None,
         });
         started.serve_now(&device.person);
         // Let the serving task register its prefix before anything is asked.
         tokio::time::sleep(Duration::from_millis(1)).await;
         Ok(started)
+    }
+
+    /// As [`attach`](Self::attach), with the real service in place of what is put together here.
+    /// `host`: what its person's agent is made of, the first time it starts.
+    pub(crate) async fn serviced(
+        fabric: &Fabric,
+        device: &DeviceSpec,
+        key: Arc<dyn Signer>,
+        newest: Newest,
+        host: impl FnOnce(Me, ForwarderEngine, Arc<dyn PacketSigner>) -> anyhow::Result<Host>,
+        mut disks: Disks,
+    ) -> anyhow::Result<Arc<NewPolicy>> {
+        let (engine, link) = node(fabric, device)?;
+        let public = public(&*key)?;
+        let me = Me {
+            person: device.person.clone(),
+            device: device.name(),
+            key: key.key_name().clone(),
+            public,
+        };
+        let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(DeviceKey(key))));
+        let agent = match &disks.agent {
+            Some(agent) => Arc::clone(agent),
+            None => SimAgent::new(host(me.clone(), engine.clone(), Arc::clone(&signer))?)?,
+        };
+        disks.agent = Some(Arc::clone(&agent));
+        // What is asked under this person's name leaves for their other devices too.
+        engine.strategy_table().insert(
+            &device.person,
+            Arc::new(ndn_strategy::MulticastStrategy::new())
+                as Arc<dyn ndn_strategy::ErasedStrategy>,
+        );
+        // As a link's routes are laid: what the service registers beneath them keeps them.
+        let routes = [Name::root(), device.person.clone()].map(|prefix| Route { prefix, cost: 0 });
+        EngineFaces(engine.clone()).add_routes(link, &routes);
+        let ds = Arc::clone(&disks.objects) as Arc<dyn DataStore>;
+        let service = (agent.serves(ds).await)
+            .map_err(|e| anyhow::anyhow!("the service of {}: {}", me.device, e.why))?;
+        let kit = service.kit();
+        Ok(Arc::new(NewPolicy {
+            person: me.person,
+            key: me.key,
+            own: ndn_object::key_digest(&public),
+            engine,
+            link,
+            signer,
+            validator: kit.validator,
+            objects: kit.objects,
+            policy: kit.policy,
+            net: Arc::new(kit.net),
+            cancel: CancellationToken::new(),
+            disks,
+            newest,
+            claims: Mutex::new(Vec::new()),
+            service: Some(Serviced {
+                changes: service.changes(),
+                service: Arc::new(service),
+                agent,
+            }),
+        }))
+    }
+
+    /// The real service, on a device that has it.
+    pub(crate) fn service(&self) -> Option<&Serviced> {
+        self.service.as_ref()
+    }
+
+    /// What changed since the last call, as whoever empties the notices' queue is told.
+    pub(crate) fn changed(&self) -> Option<ndn_policy::Changed> {
+        self.service.as_ref().map(|s| s.changes.take())
     }
 
     /// An application node on the device's forwarder, ending with the device.
@@ -274,6 +374,14 @@ impl NewPolicy {
     /// The process ends: its faces and serving tasks with it.
     pub(crate) fn stop(&self) {
         self.cancel.cancel();
+        if let Some(s) = &self.service {
+            s.agent.kill();
+            let service = Arc::clone(&s.service);
+            // Of the dead process: nothing of it reaches the next one's disk, nor the network.
+            tokio::spawn(async move {
+                let _ = service.close().await;
+            });
+        }
     }
 
     /// Cancelled once the process ended.
@@ -338,6 +446,14 @@ impl NewPolicy {
             .map(|(_, _, c)| c.clone());
         if let Some(c) = held {
             return Ok(c);
+        }
+        // The first lane is the service's own.
+        if let Some(s) = self.service.as_ref().filter(|_| lane == 0) {
+            let p = PolicyId {
+                owner: self.person.clone(),
+                pid: pid.clone(),
+            };
+            return s.service.claim(&p).await.map_err(refused("claim"));
         }
         let ledger = self.objects.ledger();
         let mut claim = None;
@@ -514,6 +630,30 @@ impl NewPolicy {
         self.judge_again().await?;
         self.policy.refreshed(ns, &began, version);
         Ok((began, version))
+    }
+
+    /// Whether the service's validator was given a certificate of `key` that the node holds. The
+    /// world hands every node those of the persons it holds. The service gets them from whoever
+    /// it follows a collection with, and a case may hand a version over without one.
+    async fn node_certifies(&self, key: &Name) -> bool {
+        if self.service.is_none() {
+            return false;
+        }
+        let all = (self.engine.validator()).map_or_else(Vec::new, |v| v.cert_cache().all(key));
+        let any = !all.is_empty();
+        for cert in all {
+            if let Some(issuer) = &cert.issuer {
+                let node = self.engine.validator().expect("it gave this one");
+                for of in node.cert_cache().all(issuer) {
+                    self.validator.cert_cache().insert(of);
+                }
+            }
+            self.validator.cert_cache().insert(cert);
+        }
+        if any {
+            self.policy.fetched(key).await;
+        }
+        any
     }
 
     /// Judge again what arrivals and trust moves touched.
@@ -715,20 +855,41 @@ impl Policy for NewPolicy {
             if self.validator.keyring().held(&ns).is_none() {
                 let link = ndn_cert::AnchorLink::by_name(&ns)
                     .map_err(|e| Failure::new(format!("{name}: no link by name: {e}")))?;
-                ndn_identity::adopt_anchor_link_via_engine(
-                    &self.engine,
-                    self.validator.keyring(),
-                    &link,
-                )
-                .await
-                .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
+                // Where the service runs, its agent takes them in and passes them on.
+                let node = self.engine.validator();
+                let agents = node.filter(|_| self.service.is_some());
+                let holder = agents.as_ref().unwrap_or(&self.validator).keyring();
+                ndn_identity::adopt_anchor_link_via_engine(&self.engine, holder, &link)
+                    .await
+                    .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
+                let arrives = async {
+                    while self.validator.keyring().held(&ns).is_none() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(1), arrives)
+                    .await
+                    .map_err(|_| Failure::new(format!("{ns}, taken in, does not arrive")))?;
                 self.judge_again().await?;
             }
             return Ok(Admission::Stored);
         }
+        if self.node_certifies(name).await {
+            return Ok(Admission::Stored);
+        }
         let wire = self.net.fetch(name, None).await.map_err(refused("fetch"))?;
         if VersionName::parse(name.clone()).is_ok() {
-            return self.admit(wire).await;
+            let admitted = self.admit(wire.clone()).await?;
+            let mut any = false;
+            if let Admission::Pending { want } = &admitted {
+                for n in want {
+                    any |= self.node_certifies(n).await;
+                }
+            }
+            return match any {
+                true => self.admit(wire).await,
+                false => Ok(admitted),
+            };
         }
         // A certificate a verdict wanted: the node's validator takes it, as its fetcher would.
         let data = ndn_packet::Data::decode(wire)
@@ -736,6 +897,8 @@ impl Policy for NewPolicy {
         let cert = Certificate::decode(&data)
             .map_err(|e| Failure::new(format!("{name}: not a certificate: {e}")))?;
         self.validator.cert_cache().insert(cert);
+        // What waited for it is judged again.
+        self.policy.fetched(name).await;
         Ok(Admission::Stored)
     }
 
@@ -806,7 +969,8 @@ impl Policy for NewPolicy {
     }
 
     fn take_changed(&self) -> Option<Vec<Name>> {
-        match self.policy.take_changed() {
+        let changed = self.changed();
+        match changed.unwrap_or_else(|| self.policy.take_changed()) {
             ndn_policy::Changed::All => None,
             ndn_policy::Changed::These(those) => {
                 Some(those.into_iter().map(|(_, oid)| oid).collect())
@@ -824,10 +988,17 @@ impl Policy for NewPolicy {
         if let Some(version) = answered {
             self.policy.refreshed(&self.person, &began, version);
         }
+        if self.service.is_some() {
+            // The service passes on what changed.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         Ok(())
     }
 
     fn mark(&self, key: &Name, since_ms: u64) -> Result<(), Failure> {
+        if let Some(s) = &self.service {
+            s.agent.suspects(key, since_ms);
+        }
         self.validator
             .suspect(key, since_ms)
             .map_err(refused("suspect"))

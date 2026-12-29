@@ -212,6 +212,7 @@ fn certificates(root: &Ed25519Signer, device: &Ed25519Signer) -> (Certificate, C
         device.key_name().clone().append("NA").append_version(1),
         &device.public_key_bytes(),
     )
+    .content_type(ndn_packet::meta_info::ContentType::Key)
     .sign_sync(
         SignatureType::SignatureEd25519,
         Some(root.key_name()),

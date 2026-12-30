@@ -16,7 +16,7 @@ use std::time::Duration;
 use ndn_access::ValidatorPersonKeys;
 use ndn_app::ForwarderEngine;
 use ndn_heap::Name;
-use ndn_join::{Adoption, Anchor, CodeState, Config, Joins, Offer, Parts, Role};
+use ndn_join::{Adoption, Anchor, CodeState, Config, Joins, Line, Offer, Parts, Role, Stranger};
 use ndn_pair_code::{HintCandidate, HintKind, LinkHint, introduction_prefixes};
 use ndn_policy::PolicyId;
 use ndn_refusal::{NextStep, Reason, Refused};
@@ -98,6 +98,16 @@ impl ndn_join::Host for Host {
             Ok(())
         })
     }
+
+    /// Nobody in this world is known by two root keys.
+    fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async {
+            let why = "this world reads no other line".to_owned();
+            Err(host_refuses(NextStep::RetryLater, why))
+        })
+    }
+
+    fn ask_about(&self, _: &Stranger, _: &Line) {}
 
     fn follow<'a>(
         &'a self,

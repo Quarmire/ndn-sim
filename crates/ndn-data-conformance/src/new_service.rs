@@ -15,7 +15,7 @@ use ndn_access::{HeldPersonKeys, PersonOpen};
 use ndn_app::{Connection, EngineAppExt, ForwarderEngine};
 use ndn_data_service::{Agent, Allowed, App, Event, Me, Right, Service, Serving};
 use ndn_heap::Name;
-use ndn_join::{Adoption, Anchor};
+use ndn_join::{Adoption, Anchor, Line, Stranger};
 use ndn_pair_code::{HintCandidate, HintKind, LinkHint, introduction_prefixes};
 use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{ContentKey, Keyring};
@@ -234,6 +234,18 @@ impl Agent for SimAgent {
     }
 
     fn asked(&self, _: &str, _: &Name, _: Right) {}
+
+    /// Nobody in this world is known by two root keys.
+    fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async { Err(no(NextStep::RetryLater, "this world reads no other line")) })
+    }
+
+    fn ask_about(&self, _: &Stranger, _: &Line) {}
+
+    /// The world links its devices itself.
+    fn known<'a>(&'a self, _: &'a [(Name, LinkHint)]) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn signer(&self) -> Arc<dyn PacketSigner> {
         Arc::clone(&self.host.signer)

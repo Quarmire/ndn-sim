@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use ndn_app::{Consumer, EngineAppExt, ForwarderEngine, Node, ServeGuard};
-use ndn_cert::{AnchorLink, GenesisKey, OldRoot, RecoveryPlan, RecoverySeed};
+use ndn_cert::{AnchorLink, GenesisKey, RecoveryPlan, RecoverySeed};
 use ndn_heap::Name;
 use ndn_link::{EngineFaces, FaceSink};
 use ndn_namespace::publish::{OwnCertificates, PublishedContexts};
@@ -1594,11 +1594,11 @@ impl Common {
         let plan = RecoveryPlan {
             new_root: &anchor,
             new_root_device_keys: &[],
-            old_root: OldRoot::Compromised,
             device_keys: &[],
             kept_kits: &[],
             cuts: &[],
             lost_at: fabric.clock().now_ns() / 1_000_000,
+            stood: Default::default(),
             at: None,
         };
         // As a revocation, a recovery rotates the person's code-3 key, if there is one.

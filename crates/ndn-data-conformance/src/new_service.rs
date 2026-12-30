@@ -235,6 +235,11 @@ impl Agent for SimAgent {
 
     fn asked(&self, _: &str, _: &Name, _: Right) {}
 
+    /// No device of this world is paired again by a code.
+    fn accepted_key(&self) -> BoxFuture<'_, Result<Option<[u8; 32]>, Refused>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Nobody in this world is known by two root keys.
     fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
         Box::pin(async { Err(no(NextStep::RetryLater, "this world reads no other line")) })

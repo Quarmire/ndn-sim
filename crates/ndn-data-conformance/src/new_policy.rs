@@ -614,7 +614,8 @@ impl NewPolicy {
         if keyring.held(ns).is_none() {
             let link = ndn_cert::AnchorLink::by_name(ns)
                 .map_err(|e| Failure::new(format!("{ns}: no link by name: {e}")))?;
-            ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link, None)
+            let once = ndn_identity::Asking::once();
+            ndn_identity::adopt_anchor_link_via_engine(&self.engine, keyring, &link, None, &once)
                 .await
                 .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
         }
@@ -872,9 +873,16 @@ impl Policy for NewPolicy {
                 let node = self.engine.validator();
                 let agents = node.filter(|_| self.service.is_some());
                 let holder = agents.as_ref().unwrap_or(&self.validator).keyring();
-                ndn_identity::adopt_anchor_link_via_engine(&self.engine, holder, &link, None)
-                    .await
-                    .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
+                let once = ndn_identity::Asking::once();
+                ndn_identity::adopt_anchor_link_via_engine(
+                    &self.engine,
+                    holder,
+                    &link,
+                    None,
+                    &once,
+                )
+                .await
+                .map_err(|e| Failure::new(format!("adopting {ns} by name: {e}")))?;
                 let arrives = async {
                     while self.validator.keyring().held(&ns).is_none() {
                         tokio::time::sleep(Duration::from_millis(1)).await;

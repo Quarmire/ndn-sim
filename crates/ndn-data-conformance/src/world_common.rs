@@ -1739,7 +1739,8 @@ impl Common {
         // As the daemon adopts a link: the context inline, or fetched by name through the
         // node's engine, whose validator is told to expect it.
         let keyring = validator.keyring();
-        ndn_identity::adopt_anchor_link_via_engine(&engine, keyring, &link, None).await?;
+        let once = ndn_identity::Asking::once();
+        ndn_identity::adopt_anchor_link_via_engine(&engine, keyring, &link, None, &once).await?;
         // As a daemon's link library does on the trust event: carry the person's sync group and
         // route it over the link to the hub.
         (self.route(fabric, device.node)?)(&link.namespace);

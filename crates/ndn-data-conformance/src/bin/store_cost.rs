@@ -396,7 +396,7 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
     );
     let soid = Oid {
         root: ObjectRoot::derived(&name("/bench"), b"sealed policy"),
-        readable: Vec::new(),
+        readable: shared(),
     };
     let sclaim = ledger
         .claim(objects.key_digest(), &soid.pid(), [0; 16])
@@ -437,11 +437,17 @@ async fn judged(ds: Arc<dyn DataStore>, records: Arc<dyn DataStore>, pib: &Path)
 }
 
 impl Judged {
-    /// A new collection of this person's, and a claim on its stream.
-    async fn collection(&self, id: &str, out: &mut Samples) -> (PolicyId, Claim) {
+    /// A new collection of this person's, and a claim on its stream; `readable`: whom its name
+    /// says it is for.
+    async fn collection(
+        &self,
+        id: &str,
+        readable: Vec<NameComponent>,
+        out: &mut Samples,
+    ) -> (PolicyId, Claim) {
         let oid = Oid {
             root: ObjectRoot::derived(&name("/bench"), id.as_bytes()),
-            readable: Vec::new(),
+            readable,
         };
         let claim = (self.objects.ledger())
             .claim(self.objects.key_digest(), &oid.pid(), [0; 16])
@@ -476,7 +482,7 @@ impl Judged {
                 0,
             )],
         };
-        let (p, _) = self.collection(&format!("plain {n}"), out).await;
+        let (p, _) = (self.collection(&format!("plain {n}"), Vec::new(), out)).await;
         let start = Instant::now();
         let a = self.access.admit(&p, &guest).await;
         out.push(("admit, no list".into(), start.elapsed()));
@@ -488,7 +494,7 @@ impl Judged {
         out.push(("let_go, no list".into(), start.elapsed()));
         g.expect("let go");
 
-        let (p, claim) = self.collection(&format!("sealed {n}"), out).await;
+        let (p, claim) = (self.collection(&format!("sealed {n}"), shared(), out)).await;
         let start = Instant::now();
         let c = self.access.create_list(&p, Vec::new()).await;
         out.push(("create_list".into(), start.elapsed()));
@@ -851,6 +857,13 @@ fn bench_context(v: u64) -> SignedTrustContext {
     assert!(ctx.add_anchor(anchor));
     ctx.set_schema(schema);
     ctx
+}
+
+/// What the name of a collection with a list ends with.
+fn shared() -> Vec<NameComponent> {
+    vec![NameComponent::generic(Bytes::from_static(
+        ndn_object::SHARED,
+    ))]
 }
 
 /// The collection `m2` measures.

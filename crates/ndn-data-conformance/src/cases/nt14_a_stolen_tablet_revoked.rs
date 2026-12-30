@@ -40,6 +40,7 @@ const LAPTOP: Dev = Dev(0);
 const TABLET: Dev = Dev(1);
 const PHONE: Dev = Dev(2);
 const BOB: Dev = Dev(3);
+const MALLORY: Dev = Dev(4);
 
 fn plan() -> Plan {
     let mut p = Plan::new();
@@ -58,17 +59,23 @@ fn run(w: &World) -> CaseFuture<'_> {
             member(w, LAPTOP).await?,
             member(w, TABLET).await?,
             member(w, BOB).await?,
-            member(w, Dev(4)).await?,
+            member(w, MALLORY).await?,
         );
         let (laptop_a, bob_a) = (w.access(LAPTOP).await?, w.access(BOB).await?);
+        let mallory_a = w.access(MALLORY).await?;
         w.access(TABLET).await?;
-        let first = laptop.p.create("doc", &[person("bob")]).await?;
+        let first = laptop.p.create_shared("doc", &[person("bob")]).await?;
+        let both = [
+            (person("bob"), Reading::Now),
+            (person("mallory"), Reading::Now),
+        ];
+        let first = laptop_a.create_list(&first, &both).await?.policy;
         for m in [&laptop, &tablet, &bob, &mallory] {
             m.follows(w, &first).await?;
         }
         let with = changed(&*tablet.p, &first, vec![Edit::Add(person("mallory"))]).await?;
         mallory.gets(w, std::slice::from_ref(&with)).await?;
-        let hers = mallory.writes(&with, "m", &[], "mallory").await?;
+        let hers = seals(w, &mallory, &*mallory_a, &with, "mallory").await?;
         tablet.gets(w, std::slice::from_ref(&hers)).await?;
         let without = changed(
             &*tablet.p,
@@ -85,7 +92,7 @@ fn run(w: &World) -> CaseFuture<'_> {
         }
         laptop.p.refresh().await?;
         let list = laptop_a
-            .create_list(&first, &[(person("bob"), Reading::Now)])
+            .change_list(&first, &[(person("bob"), Reading::Now)])
             .await?;
         bob.gets(w, std::slice::from_ref(&list.policy)).await?;
         let theirs = seals(w, &bob, &*bob_a, &list.policy, "bob").await?;

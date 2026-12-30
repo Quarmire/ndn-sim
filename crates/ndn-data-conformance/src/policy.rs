@@ -201,6 +201,10 @@ pub trait Policy: Send + Sync {
     /// `writers` its writers. Returns its first version.
     async fn create(&self, id: &str, writers: &[Name]) -> Result<Name, Failure>;
 
+    /// The same for a policy that is to have a list of readers, as its name says: nothing is
+    /// written under it before that is there.
+    async fn create_shared(&self, id: &str, writers: &[Name]) -> Result<Name, Failure>;
+
     /// A new version of the policy `policy` (any of its versions) over the heads this device
     /// may merge, with `edits` applied to their union. Returns it.
     async fn change(&self, policy: &Name, edits: Vec<Edit>) -> Result<Name, Failure>;

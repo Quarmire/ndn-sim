@@ -103,7 +103,7 @@ pub(super) async fn listed(
     writers: &[Name],
     readers: &[(Name, Reading)],
 ) -> Result<Name, Failure> {
-    let pv = owner.create(id, writers).await?;
+    let pv = owner.create_shared(id, writers).await?;
     let made = access.create_list(&pv, readers).await?;
     ensure!(
         made.pending.is_empty(),

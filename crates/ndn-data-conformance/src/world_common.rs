@@ -1595,6 +1595,7 @@ impl Common {
             new_root: &anchor,
             new_root_device_keys: &[],
             old_root: OldRoot::Compromised,
+            device_keys: &[],
             kept_kits: &[],
             cuts: &[],
             lost_at: fabric.clock().now_ns() / 1_000_000,

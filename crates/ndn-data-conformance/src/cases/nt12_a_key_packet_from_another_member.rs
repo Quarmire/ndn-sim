@@ -67,7 +67,7 @@ fn run(w: &World) -> CaseFuture<'_> {
         ];
         let pv = alice
             .p
-            .create("doc", &[person("bob"), person("carol")])
+            .create_shared("doc", &[person("bob"), person("carol")])
             .await?;
         alice.n.join(&pv).await?;
         let first = alice_a.create_list(&pv, &readers).await?;

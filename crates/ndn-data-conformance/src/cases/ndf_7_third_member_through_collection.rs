@@ -107,20 +107,16 @@ fn run(w: &World) -> CaseFuture<'_> {
             j == Judged::Valid { writer: dave_ns },
             "with {wanted:?} fetched Carol judges Dave's version {j:?}"
         );
-        stage_four(w, &pv2, &d).await
+        stage_four(w).await
     })
 }
 
-/// The stage-4 half: Alice lists Carol and Dave as readers of the collection. Dave seals a
-/// write; Carol reads it through what the collection gives (its list version and key packets,
+/// The stage-4 half: in a collection for few of Alice's Dave writes, and Carol and Dave read.
+/// Dave seals a write; Carol reads it through what the collection gives (its list and key packets,
 /// by Name); Mallory, a stranger to it, holding all of it opens nothing. Alice lets Dave go
 /// (`let_go`: his removal and a list without him, in one change) and seals again: Dave opens
 /// nothing of it.
-async fn stage_four(
-    w: &World,
-    pv: &ndn_heap::Name,
-    dave_first: &ndn_heap::Name,
-) -> Result<(), crate::Failure> {
+async fn stage_four(w: &World) -> Result<(), crate::Failure> {
     let (alice, alice_a) = (w.policy(ALICE).await?, w.access(ALICE).await?);
     let (carol, carol_a) = (w.policy(CAROL).await?, w.access(CAROL).await?);
     let (dave, dave_a) = (w.policy(DAVE).await?, w.access(DAVE).await?);
@@ -129,9 +125,10 @@ async fn stage_four(
     let dave_ns = self_certifying_person(&DAVE_KEY);
 
     alice.refresh().await?;
+    let pv = (alice.create_shared("letters", std::slice::from_ref(&dave_ns))).await?;
     let listed = alice_a
         .create_list(
-            pv,
+            &pv,
             &[
                 (person("carol"), Reading::Now),
                 (dave_ns.clone(), Reading::Now),
@@ -149,15 +146,14 @@ async fn stage_four(
     reads(w, &*carol_a, &*carol, &sealed_write, "dave sealed").await?;
     opens_nothing(w, &*mallory_a, &*mallory, &*alice_a, &sealed_write).await?;
 
-    // The bound names what Alice holds of Dave's: both his writes.
-    take(w, &*alice, dave_first).await?;
+    // The bound names what Alice holds of Dave's.
     take(w, &*alice, &sealed_write).await?;
     alice.refresh().await?;
     let gone = alice_a
         .let_go(
             &listed.policy,
             &dave_ns,
-            &[dave_first.clone(), sealed_write.clone()],
+            std::slice::from_ref(&sealed_write),
         )
         .await?;
     let after = sealed(w, &*alice_a, &*alice, &gone, &[], "after dave").await?;

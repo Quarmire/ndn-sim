@@ -723,26 +723,16 @@ fn admission(a: Admitted) -> Admission {
     }
 }
 
-#[async_trait::async_trait]
-impl Policy for NewPolicy {
-    fn person(&self) -> Name {
-        self.person.clone()
-    }
-
-    fn key(&self) -> Name {
-        self.key.clone()
-    }
-
-    fn key_digest(&self) -> [u8; 32] {
-        self.own
-    }
-
-    async fn create(&self, id: &str, writers: &[Name]) -> Result<Name, Failure> {
+impl NewPolicy {
+    async fn create_as(
+        &self,
+        id: &str,
+        readable: &[u8],
+        writers: &[Name],
+    ) -> Result<Name, Failure> {
         let oid = Oid {
             root: ObjectRoot::derived(&self.person, id.as_bytes()),
-            readable: vec![NameComponent::generic(Bytes::copy_from_slice(
-                id.as_bytes(),
-            ))],
+            readable: vec![NameComponent::generic(Bytes::copy_from_slice(readable))],
         };
         let mut w = writers.to_vec();
         w.sort();
@@ -768,6 +758,29 @@ impl Policy for NewPolicy {
             .next()
             .map(|v| v.name().clone())
             .ok_or_else(|| Failure::new("a created policy has no head"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Policy for NewPolicy {
+    fn person(&self) -> Name {
+        self.person.clone()
+    }
+
+    fn key(&self) -> Name {
+        self.key.clone()
+    }
+
+    fn key_digest(&self) -> [u8; 32] {
+        self.own
+    }
+
+    async fn create(&self, id: &str, writers: &[Name]) -> Result<Name, Failure> {
+        self.create_as(id, id.as_bytes(), writers).await
+    }
+
+    async fn create_shared(&self, id: &str, writers: &[Name]) -> Result<Name, Failure> {
+        self.create_as(id, ndn_object::SHARED, writers).await
     }
 
     async fn change(&self, policy: &Name, edits: Vec<Edit>) -> Result<Name, Failure> {

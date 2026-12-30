@@ -87,7 +87,7 @@ pub(super) async fn collection(
     alice: &Side,
     text: &str,
 ) -> Result<(Name, Name), Failure> {
-    let pv = alice.m.p.create("doc", &[]).await?;
+    let pv = alice.m.p.create_shared("doc", &[]).await?;
     alice.m.p.refresh().await?;
     let pv = alice.a.create_list(&pv, &[]).await?.policy;
     alice.m.follows(w, &pv).await?;

@@ -63,7 +63,10 @@ pub(super) async fn collection(
     all: &[&Side],
 ) -> Result<Name, Failure> {
     let writers: Vec<Name> = writers.iter().map(|p| person(p)).collect();
-    let mut pv = owner.m.p.create(id, &writers).await?;
+    let mut pv = match readers {
+        Some(_) => owner.m.p.create_shared(id, &writers).await?,
+        None => owner.m.p.create(id, &writers).await?,
+    };
     owner.m.p.refresh().await?;
     if let Some(readers) = readers {
         let readers: Vec<_> = (readers.iter())

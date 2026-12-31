@@ -1600,6 +1600,8 @@ impl Common {
             lost_at: fabric.clock().now_ns() / 1_000_000,
             stood: Default::default(),
             at: None,
+            before: None,
+            earlier: None,
         };
         // As a revocation, a recovery rotates the person's code-3 key, if there is one.
         let rotation = self.enc_rotation(by).await?;

@@ -13,12 +13,9 @@
 //! `drop dup forge delay reorder blocks seed`); `--fault-seed N` replaces the seed of the profile
 //! each case runs under, the runner's or the case's own (spec history/data-layer-remainder.md §18).
 
+use ndn_data_conformance::{Network, NewReference, Report, differences, run_only};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
-
-use ndn_data_conformance::runner::PROVIDERS;
-use ndn_data_conformance::{Network, Provider, Report, differences, run_only};
 
 fn main() -> ExitCode {
     if std::env::var_os("RUST_LOG").is_some() {
@@ -78,16 +75,12 @@ fn main() -> ExitCode {
         network = network.seeded(seed);
     }
 
-    let providers: Vec<Arc<dyn Provider>> = PROVIDERS.iter().map(|make| make()).collect();
-    let provider = match wanted {
-        Some(name) => match providers.into_iter().find(|p| p.name() == name) {
-            Some(p) => Some(p),
-            None => {
-                eprintln!("no provider named {name:?}; the only one is \"ndn-heap\"");
-                return ExitCode::from(2);
-            }
-        },
-        None => providers.into_iter().next(),
+    let provider = match wanted.as_deref() {
+        None | Some("ndn-heap") => Some(NewReference::new()),
+        Some(name) => {
+            eprintln!("no provider named {name:?}; the only one is \"ndn-heap\"");
+            return ExitCode::from(2);
+        }
     };
 
     let report = run_only(provider, &only, &network);

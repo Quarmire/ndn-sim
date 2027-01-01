@@ -64,16 +64,16 @@ async fn builder_attaches_radios_and_two_nodes_exchange_over_the_air() {
         "mcs surfaced as an ext signal"
     );
 
-    // The scene exposes radio reachability edges (RSSI) — "links light up by RSSI".
-    let scene = fabric.scene_snapshot();
-    assert_eq!(
-        scene.radio_links.len(),
-        1,
-        "two in-range radios ⇒ one RSSI edge"
-    );
+    // The unified trace captured radio TX and successful delivery with RSSI.
+    let radio_deliveries = fabric
+        .trace()
+        .snapshot()
+        .into_iter()
+        .filter(|e| matches!(e.kind, ndn_sim::trace::TraceKind::RadioDelivery { .. }))
+        .count();
     assert!(
-        scene.radio_links[0].rssi_dbm > -60.0,
-        "metres apart ⇒ strong RSSI"
+        radio_deliveries >= 1,
+        "in-range radio exchange must record RadioDelivery trace events"
     );
 
     fabric.shutdown().await;

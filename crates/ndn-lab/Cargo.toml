@@ -1,0 +1,23 @@
+[package]
+name = "ndn-lab"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "CLI runner, step debugger, diff tool, and CI validation gate for ndn-sim"
+
+[[bin]]
+name = "ndn-lab"
+path = "src/main.rs"
+
+[dependencies]
+ndn-sim            = { path = "../ndn-sim" }
+ndn-packet         = { workspace = true, features = ["std"] }
+ndn-engine         = { workspace = true }
+clap               = { workspace = true }
+anyhow             = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+tokio              = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }

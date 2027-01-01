@@ -15,17 +15,11 @@ classification = "research"
 name = "ndn-data-conformance"
 path = "src/main.rs"
 
-# The store cost table (SHAPES-DATA-CORE §13.2): `ndn-object` against `ndn-heap`, release only.
-[[bin]]
-name = "store_cost"
-path = "src/bin/store_cost.rs"
-
 [dependencies]
 ndn-sim     = { path = "../ndn-sim" }
 ndn-app     = { workspace = true }
 ndn-security = { workspace = true }
-# `store-fjall`: the on-disk `BackendStore` the store cost table measures on (`store_cost`).
-ndn-sync    = { workspace = true, features = ["store-fjall"] }
+ndn-sync    = { workspace = true }
 # Introduction codes the cases alter; anchor links the provider adopts.
 ndn-trust-envelope = { workspace = true }
 # The data layer on every device (`new_reference`).
@@ -37,7 +31,7 @@ ndn-heap    = { workspace = true, features = ["adversary"] }
 ndn-object  = { workspace = true }
 ndn-signer  = { workspace = true }
 ndn-refusal = { workspace = true }
-# The writer authority: policies, per-version validity, heads (stage 3 cases, `store_cost`).
+# The writer authority: policies, per-version validity, heads (stage 3 cases).
 ndn-policy  = { workspace = true }
 # Access per reader person, sealing and hold proofs (stage 4 cases, `new_access`).
 ndn-access  = { workspace = true }

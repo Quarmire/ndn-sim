@@ -7,7 +7,7 @@ use ndn_sim::{FAULTY, Faults, VirtualKernel};
 
 use crate::case::{Case, Failure};
 use crate::cases::CASES;
-use crate::provider::Provider;
+use crate::new_reference::NewReference;
 use crate::report::{CaseResult, Cost, NetworkReport, Report, Status};
 use crate::world::{Plan, World};
 
@@ -103,9 +103,6 @@ impl Network {
     }
 }
 
-/// The implementations the runner knows, by constructor: `ndn-heap` alone.
-pub const PROVIDERS: &[fn() -> Arc<dyn Provider>] = &[crate::new_reference::NewReference::provider];
-
 /// The seed of the thread-local RNG `ndn-sync` draws its jitter from (the periodic sync interval
 /// and the suppression delay), set before each case. Unseeded, it is seeded per process from the
 /// OS, and in a suite it carries over from the case before: a case's devices would send their sync
@@ -119,7 +116,7 @@ const JITTER_SEED: u64 = 0x6e64_6e2d_6461_7461;
 /// [`Status::NotImplemented`].
 pub fn run_case(
     case: &Case,
-    provider: Option<&Arc<dyn Provider>>,
+    provider: Option<&Arc<NewReference>>,
     network: &Network,
 ) -> CaseResult {
     let mut plan = (case.plan)();
@@ -217,13 +214,13 @@ pub fn run_case(
 }
 
 /// Run every case, in study order, against `provider` on a clean network.
-pub fn run_all(provider: Option<Arc<dyn Provider>>) -> Report {
+pub fn run_all(provider: Option<Arc<NewReference>>) -> Report {
     run_only(provider, &[], &Network::clean())
 }
 
 /// Run the cases whose ids are in `only` (every case when it is empty), in study order, on
 /// `network`.
-pub fn run_only(provider: Option<Arc<dyn Provider>>, only: &[String], network: &Network) -> Report {
+pub fn run_only(provider: Option<Arc<NewReference>>, only: &[String], network: &Network) -> Report {
     let cases = CASES
         .iter()
         .filter(|c| only.is_empty() || only.iter().any(|id| id == c.id))

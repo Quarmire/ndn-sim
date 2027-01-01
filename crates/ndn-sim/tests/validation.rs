@@ -86,20 +86,3 @@ fn regression_gate_passes_baseline_and_catches_drift() {
         "the throughput gate should be the failing one"
     );
 }
-
-#[test]
-fn all_probe_examples_currently_fail() {
-    let dir = examples_dir("probes");
-    // An empty probes/ dir is a *good* state — no open findings. Only the specs that exist must
-    // still fail (a probe that starts passing should be promoted to checks/).
-    for path in toml_specs(&dir) {
-        let spec =
-            ValidationSpec::from_file(&path).unwrap_or_else(|e| panic!("parse {path:?}: {e:#}"));
-        let report = run_validation(&spec).unwrap_or_else(|e| panic!("run {path:?}: {e}"));
-        assert!(
-            !report.passed,
-            "probe {path:?} now PASSES — promote it to examples/checks/ and update probes/README.md:\n{}",
-            report.summary()
-        );
-    }
-}

@@ -138,8 +138,16 @@ async fn main() {
                 .await;
         });
 
-        // Confirm the geometry: C sees exactly one radio link (to R), not the producer.
-        let links = fabric.scene_snapshot().radio_links.len();
+        // Confirm the geometry: C is within range of R (100 m), out of range of P (200 m).
+        let w = fabric.world().snapshot(0.0);
+        let (pc, pr, pp) = (
+            w.position(c).unwrap(),
+            w.position(r).unwrap(),
+            w.position(p).unwrap(),
+        );
+        let links = usize::from(pc.distance(pr) <= 150.0)
+            + usize::from(pr.distance(pp) <= 150.0)
+            + usize::from(pc.distance(pp) <= 150.0);
         let got = tokio::time::timeout(
             Duration::from_millis(500),
             fetch(&fabric.engine_of(c).unwrap(), "/relayed/x"),

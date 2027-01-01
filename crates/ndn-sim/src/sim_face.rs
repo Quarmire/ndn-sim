@@ -8,11 +8,14 @@
 //! models IP fragmentation (a datagram above the path MTU dies if any fragment does), and a
 //! profile on a [`SharedChannel`] contends for airtime with its siblings.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use ndn_packet::lp::{LpHeaders, LpPacket, encode_lp_with_headers, is_lp_packet};
 use ndn_runtime::{Instant, Runtime};
 use ndn_transport::face::ScopePolicy;
 use ndn_transport::{
@@ -21,22 +24,63 @@ use ndn_transport::{
 };
 use parking_lot::Mutex;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::trace;
 
 use crate::faults::{Fate, FaultStream};
 use crate::shared_channel::SharedChannel;
-use crate::sim_link::{FaceProfile, IPV4_HEADER, LinkConfig, UDP_HEADER};
+use crate::sim_link::{
+    DEFAULT_TX_QUEUE_CAPACITY, FaceProfile, IPV4_HEADER, LinkConfig, UDP_HEADER,
+};
+use crate::topology::NodeId;
+use crate::trace::{DropCause, TraceKind, TraceLog, classify_wire};
 
 /// The longest side frame a simulated face carries: the channel's own stream-frame grant (1 MiB).
 /// A datagram frame is also held to the face's MTU, where it has one.
 const SIDE_FRAME_MAX: usize = 1 << 20;
 
-/// A frame the link did not lose: how many copies arrive, after how long.
+/// A frame the link did not lose: how many copies arrive, when, and whether ECN-marked.
 struct Sent {
     copies: u8,
     wait: Duration,
+    deliver_at: Instant,
     pkt: Bytes,
+    congestion_marked: bool,
+}
+
+/// Entry inside a [`SimFace`]'s bounded per-link TX worker queue.
+struct ScheduledFrame {
+    deliver_at: Instant,
+    seq: u64,
+    copies: u8,
+    pkt: Bytes,
+    /// Released automatically when the TX worker finishes delivering the frame.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PartialEq for ScheduledFrame {
+    fn eq(&self, other: &Self) -> bool {
+        (self.deliver_at, self.seq) == (other.deliver_at, other.seq)
+    }
+}
+impl Eq for ScheduledFrame {}
+impl PartialOrd for ScheduledFrame {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScheduledFrame {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.deliver_at, self.seq).cmp(&(other.deliver_at, other.seq))
+    }
+}
+
+/// Optional packet-level trace attachment for a [`SimFace`].
+#[derive(Clone)]
+struct FaceTrace {
+    log: Arc<TraceLog>,
+    node: NodeId,
+    link_id: Option<usize>,
 }
 
 /// Which wire frames a [`HoldRule`] arms on, by network-packet type. On an NDNLPv2 link (every
@@ -135,6 +179,10 @@ pub struct LinkState {
     hold: Mutex<Option<HoldActive>>,
     /// A standing [`Faults`](crate::Faults) profile on this direction and its draws.
     faults: Mutex<Option<FaultStream>>,
+    /// Cumulative frames dropped because the bounded TX queue was full.
+    tail_drops: AtomicU64,
+    /// Cumulative frames stamped with an NDNLPv2 `CongestionMark`.
+    ecn_marks: AtomicU64,
 }
 
 impl LinkState {
@@ -145,7 +193,27 @@ impl LinkState {
             extra_delay_ns: AtomicU64::new(0),
             hold: Mutex::new(None),
             faults: Mutex::new(None),
+            tail_drops: AtomicU64::new(0),
+            ecn_marks: AtomicU64::new(0),
         })
+    }
+
+    /// Number of frames tail-dropped because the bounded TX queue filled.
+    pub fn tail_drops(&self) -> u64 {
+        self.tail_drops.load(Ordering::Relaxed)
+    }
+
+    /// Number of frames stamped with NDNLPv2 `CongestionMark` by the TX queue.
+    pub fn ecn_marks(&self) -> u64 {
+        self.ecn_marks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_tail_drop(&self) {
+        self.tail_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_ecn_mark(&self) {
+        self.ecn_marks.fetch_add(1, Ordering::Relaxed);
     }
     /// Cut / restore the link (drop everything when `true`).
     pub fn set_down(&self, down: bool) {
@@ -292,6 +360,16 @@ pub struct SimFace {
     /// Optional name-aware per-prefix accounting: when set, this face classifies
     /// each frame and counts it into the shared table (see [`crate::netstat`]).
     prefix_tap: Option<crate::netstat::PrefixTap>,
+    /// Optional unified trace log attachment.
+    trace: Option<FaceTrace>,
+    /// Bounded TX queue capacity (frames).
+    queue_cap: usize,
+    /// Semaphore with `queue_cap` permits capping frames in flight inside the TX worker.
+    tx_permits: Arc<Semaphore>,
+    /// Monotonic tie-breaker for datagram TX scheduling.
+    tx_seq: AtomicU64,
+    /// Lazily spawned single per-face TX worker (dropped when `SimFace` drops).
+    tx_queue: Mutex<Option<mpsc::UnboundedSender<ScheduledFrame>>>,
 }
 
 impl SimFace {
@@ -308,6 +386,11 @@ impl SimFace {
         // a per-run `world_seed` (so a seed sweep draws a *different* realization each run). A
         // `world_seed` of 0 reproduces the id-only seeding exactly (`id ^ 0 == id`).
         let face_seed = mix_seed(id.0 ^ world_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let queue_cap = if profile.link.queue_capacity == 0 {
+            DEFAULT_TX_QUEUE_CAPACITY
+        } else {
+            profile.link.queue_capacity
+        };
         Self {
             id,
             out,
@@ -326,7 +409,23 @@ impl SimFace {
             rng: Mutex::new(StdRng::seed_from_u64(face_seed)),
             state: LinkState::new(),
             prefix_tap: None,
+            trace: None,
+            queue_cap,
+            tx_permits: Arc::new(Semaphore::new(queue_cap)),
+            tx_seq: AtomicU64::new(0),
+            tx_queue: Mutex::new(None),
         }
+    }
+
+    fn queued_len(&self) -> usize {
+        self.queue_cap
+            .saturating_sub(self.tx_permits.available_permits())
+    }
+
+    /// Attach the unified fabric [`TraceLog`] to record packet TX/RX/drop events on this face.
+    pub fn with_trace(mut self, log: Arc<TraceLog>, node: NodeId, link_id: Option<usize>) -> Self {
+        self.trace = Some(FaceTrace { log, node, link_id });
+        self
     }
 
     /// The live fault knobs for this face — the fabric holds a clone so a runtime `Fault` can cut
@@ -430,6 +529,20 @@ impl Transport for SimFace {
         if let Some(tap) = &self.prefix_tap {
             tap.observe(&pkt, false);
         }
+        if let Some(tr) = &self.trace {
+            let (packet, name) = classify_wire(&pkt);
+            tr.log.record(
+                self.runtime.unix_nanos(),
+                tr.node,
+                TraceKind::PacketRx {
+                    link_id: tr.link_id,
+                    face: self.id.0,
+                    packet,
+                    name,
+                    bytes: pkt.len(),
+                },
+            );
+        }
         Ok(pkt)
     }
 
@@ -445,10 +558,17 @@ impl Transport for SimFace {
     /// in order, and the fault profile (a datagram network's draws) does not touch it.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.side_checked(&frame, class)?;
-        match self.plan(frame, class == SideClass::Stream) {
-            Some(sent) => self.deliver(sent).await.map_err(Into::into),
-            None => Ok(()),
+        let Some(sent) = self.plan(frame, class == SideClass::Stream) else {
+            return Ok(());
+        };
+        if sent.wait.is_zero() && self.queued_len() == 0 {
+            self.record_tx(&sent.pkt, sent.congestion_marked);
+            for _ in 1..sent.copies {
+                self.out.deliver(sent.pkt.clone()).await?;
+            }
+            return self.out.deliver(sent.pkt).await.map_err(Into::into);
         }
+        self.enqueue_bounded_async(sent).await
     }
 
     /// The same without waiting: a frame that crosses at once goes into the far face's queue
@@ -456,25 +576,29 @@ impl Transport for SimFace {
     /// runtime seam.
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.side_checked(&frame, class)?;
-        let Some(Sent { copies, wait, pkt }) = self.plan(frame, class == SideClass::Stream) else {
+        let Some(sent) = self.plan(frame, class == SideClass::Stream) else {
             return Ok(());
         };
-        if let (Outbound::Pipe(tx), true) = (&self.out, wait.is_zero()) {
-            for _ in 0..copies {
-                tx.try_send(pkt.clone()).map_err(|e| match e {
+        if let (Outbound::Pipe(tx), true) =
+            (&self.out, sent.wait.is_zero() && self.queued_len() == 0)
+        {
+            for _ in 0..sent.copies {
+                tx.try_send(sent.pkt.clone()).map_err(|e| match e {
                     mpsc::error::TrySendError::Full(_) => SideRefused::Full,
                     mpsc::error::TrySendError::Closed(_) => SideRefused::Closed,
                 })?;
             }
+            self.record_tx(&sent.pkt, sent.congestion_marked);
             return Ok(());
         }
-        self.deliver_later(Sent { copies, wait, pkt });
-        Ok(())
+        self.enqueue_bounded(sent, true)
     }
 
-    /// Whether the far face's queue has room for a frame: what `forward_side` finds at once
-    /// for a frame that crosses without waiting. A UDP path has no queue to fill.
+    /// Whether the link's bounded TX queue and the far face's receive queue both have room.
     fn side_room(&self, _class: SideClass) -> bool {
+        if self.tx_permits.available_permits() == 0 {
+            return false;
+        }
         match &self.out {
             Outbound::Pipe(tx) => tx.capacity() > 0,
             Outbound::Udp(_) => true,
@@ -511,6 +635,7 @@ impl SimFace {
         // A partitioned / downed link drops everything (a runtime Fault::Partition or a down link).
         if self.state.is_down() {
             trace!(face = %self.id, "SimFace: packet dropped (link down)");
+            self.record_drop(&pkt, DropCause::LinkDown);
             return None;
         }
         // Targeted hold (delay WITHOUT drop): a held frame is exempt from the loss roll —
@@ -530,6 +655,8 @@ impl SimFace {
                 Some(done) => Some(done),
                 None => {
                     trace!(face = %self.id, channel = channel.name(), "SimFace: tail-dropped (medium backlog full)");
+                    self.state.record_tail_drop();
+                    self.record_drop(&pkt, DropCause::TailDrop);
                     return None;
                 }
             },
@@ -555,6 +682,7 @@ impl SimFace {
             drop(rng);
             if lost {
                 trace!(face = %self.id, frames, "SimFace: packet dropped (loss)");
+                self.record_drop(&pkt, DropCause::Loss);
                 return None;
             }
         }
@@ -576,6 +704,7 @@ impl SimFace {
         };
         if fate.copies == 0 {
             trace!(face = %self.id, "SimFace: packet dropped (fault profile)");
+            self.record_drop(&fate.frame, DropCause::FaultProfile);
             return None;
         }
         let Fate {
@@ -631,39 +760,153 @@ impl SimFace {
             *last = deliver_at;
         }
 
-        let wait = (deliver_at + fault_delay).saturating_duration_since(now);
-        Some(Sent { copies, wait, pkt })
+        let final_deliver_at = deliver_at + fault_delay;
+        let wait = final_deliver_at.saturating_duration_since(now);
+        // Optional ECN LP CongestionMark when queue depth meets the configured threshold.
+        let (pkt, congestion_marked) = if let Some(thresh) = self.config.ecn_mark_threshold
+            && !stream
+            && pkt.first() != Some(&SIDE_MARKER)
+            && self.queued_len() >= thresh
+        {
+            self.state.record_ecn_mark();
+            (stamp_congestion_mark(&pkt), true)
+        } else {
+            (pkt, false)
+        };
+        Some(Sent {
+            copies,
+            wait,
+            deliver_at: final_deliver_at,
+            pkt,
+            congestion_marked,
+        })
     }
 
-    /// Hand a planned frame to the far end: at once, or after its delay on the runtime seam.
-    async fn deliver(&self, Sent { copies, wait, pkt }: Sent) -> Result<(), FaceError> {
-        if wait.is_zero() {
-            for _ in 1..copies {
-                self.out.deliver(pkt.clone()).await?;
+    /// Hand a planned frame to the far end: fast zero-delay direct delivery when the TX queue
+    /// is empty, otherwise through the bounded per-face TX worker.
+    async fn deliver(&self, sent: Sent) -> Result<(), FaceError> {
+        if sent.wait.is_zero() && self.queued_len() == 0 {
+            self.record_tx(&sent.pkt, sent.congestion_marked);
+            for _ in 1..sent.copies {
+                self.out.deliver(sent.pkt.clone()).await?;
             }
-            self.out.deliver(pkt).await
+            self.out.deliver(sent.pkt).await
         } else {
-            self.deliver_later(Sent { copies, wait, pkt });
+            // Tail-drop when the bounded TX queue is full (mirrors real NIC TX ring drop).
+            let _ = self.enqueue_bounded(sent, false);
             Ok(())
         }
     }
 
-    /// Delayed delivery on the runtime seam (virtual under the virtual/DES kernels).
-    fn deliver_later(&self, Sent { copies, wait, pkt }: Sent) {
+    /// Non-blocking enqueue into the single lazily-spawned bounded TX worker task.
+    fn enqueue_bounded(&self, sent: Sent, backpressure: bool) -> Result<(), SideRefused> {
+        let Ok(permit) = self.tx_permits.clone().try_acquire_owned() else {
+            self.state.record_tail_drop();
+            self.record_drop(&sent.pkt, DropCause::TailDrop);
+            trace!(face = %self.id, cap = self.queue_cap, "SimFace: tail-dropped (TX queue full)");
+            return if backpressure {
+                Err(SideRefused::Full)
+            } else {
+                Ok(())
+            };
+        };
+
+        let tx = self.ensure_worker();
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let item = ScheduledFrame {
+            deliver_at: sent.deliver_at,
+            seq,
+            copies: sent.copies,
+            pkt: sent.pkt.clone(),
+            _permit: permit,
+        };
+        if tx.send(item).is_err() {
+            self.record_drop(&sent.pkt, DropCause::PeerClosed);
+            return if backpressure {
+                Err(SideRefused::Closed)
+            } else {
+                Ok(())
+            };
+        }
+        self.record_tx(&sent.pkt, sent.congestion_marked);
+        Ok(())
+    }
+
+    /// Async enqueue for `send_side`: awaits a TX queue slot instead of failing spuriously when
+    /// a burst fills the queue, matching `Transport::send_side` / `StreamFace::send_side`.
+    async fn enqueue_bounded_async(&self, sent: Sent) -> Result<(), SideRefused> {
+        let permit = self
+            .tx_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SideRefused::Closed)?;
+        let tx = self.ensure_worker();
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let item = ScheduledFrame {
+            deliver_at: sent.deliver_at,
+            seq,
+            copies: sent.copies,
+            pkt: sent.pkt.clone(),
+            _permit: permit,
+        };
+        if tx.send(item).is_err() {
+            self.record_drop(&sent.pkt, DropCause::PeerClosed);
+            return Err(SideRefused::Closed);
+        }
+        self.record_tx(&sent.pkt, sent.congestion_marked);
+        Ok(())
+    }
+
+    fn ensure_worker(&self) -> mpsc::UnboundedSender<ScheduledFrame> {
+        let mut guard = self.tx_queue.lock();
+        if let Some(tx) = guard.as_ref() {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<ScheduledFrame>();
         let out = self.out.clone();
-        let face_id = self.id;
         let rt = Arc::clone(&self.runtime);
+        let face_id = self.id;
         self.runtime.spawn(Box::pin(async move {
-            if !wait.is_zero() {
-                rt.sleep(wait).await;
-            }
-            for _ in 0..copies {
-                if out.deliver(pkt.clone()).await.is_err() {
-                    trace!(face = %face_id, "SimFace: remote end closed during delayed delivery");
-                    return;
-                }
-            }
+            run_tx_worker(rx, out, rt, face_id).await;
         }));
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn record_tx(&self, pkt: &[u8], congestion_marked: bool) {
+        if let Some(tr) = &self.trace {
+            let (packet, name) = classify_wire(pkt);
+            tr.log.record(
+                self.runtime.unix_nanos(),
+                tr.node,
+                TraceKind::PacketTx {
+                    link_id: tr.link_id,
+                    face: self.id.0,
+                    packet,
+                    name,
+                    bytes: pkt.len(),
+                    congestion_marked,
+                },
+            );
+        }
+    }
+
+    fn record_drop(&self, pkt: &[u8], reason: DropCause) {
+        if let Some(tr) = &self.trace {
+            let (packet, name) = classify_wire(pkt);
+            tr.log.record(
+                self.runtime.unix_nanos(),
+                tr.node,
+                TraceKind::PacketDrop {
+                    link_id: tr.link_id,
+                    face: self.id.0,
+                    packet,
+                    name,
+                    reason,
+                },
+            );
+        }
     }
 
     /// A side frame this face may carry: a marked frame, a datagram within the face's MTU and a
@@ -684,4 +927,92 @@ impl SimFace {
         }
         Ok(())
     }
+}
+
+/// Single per-face TX worker task: min-heap delivery ordering by `(deliver_at, seq)`.
+/// Reliable streams already stamp strictly monotonic `deliver_at` in `plan()`, so the heap
+/// naturally delivers them FIFO while still allowing fault-injected delays to overtake when a
+/// `FaultStream` is active.
+async fn run_tx_worker(
+    mut rx: mpsc::UnboundedReceiver<ScheduledFrame>,
+    out: Outbound,
+    rt: Arc<dyn Runtime>,
+    face_id: FaceId,
+) {
+    let mut heap: BinaryHeap<Reverse<ScheduledFrame>> = BinaryHeap::new();
+    let mut rx_closed = false;
+    let mut clock = rt.now();
+    loop {
+        // Drain any already-buffered frames before sleeping so earlier deliveries overtake.
+        while let Ok(frame) = rx.try_recv() {
+            heap.push(Reverse(frame));
+        }
+        if heap.is_empty() {
+            if rx_closed {
+                return;
+            }
+            match rx.recv().await {
+                Some(frame) => heap.push(Reverse(frame)),
+                None => return,
+            }
+            continue;
+        }
+        let next_at = heap.peek().unwrap().0.deliver_at;
+        let now = rt.now().max(clock);
+        if now >= next_at {
+            let Reverse(frame) = heap.pop().unwrap();
+            for _ in 0..frame.copies {
+                if out.deliver(frame.pkt.clone()).await.is_err() {
+                    trace!(face = %face_id, "SimFace: remote end closed during TX worker delivery");
+                    return;
+                }
+            }
+            // `_permit` drops here, releasing the TX slot after delivery completes.
+            continue;
+        }
+        let wait = next_at.saturating_duration_since(now);
+        if rx_closed {
+            rt.sleep(wait).await;
+            clock = clock.max(next_at);
+        } else {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => {
+                    match msg {
+                        Some(frame) => heap.push(Reverse(frame)),
+                        None => rx_closed = true,
+                    }
+                }
+                () = rt.sleep(wait) => {
+                    clock = clock.max(next_at);
+                }
+            }
+        }
+    }
+}
+
+/// Stamp an NDNLPv2 `CongestionMark` onto an outgoing packet (preserving existing LP headers).
+fn stamp_congestion_mark(pkt: &Bytes) -> Bytes {
+    if is_lp_packet(pkt) {
+        if let Ok(lp) = LpPacket::decode(pkt.clone())
+            && let Some(frag) = lp.fragment
+        {
+            let headers = LpHeaders {
+                pit_token: lp.pit_token,
+                incoming_face_id: lp.incoming_face_id,
+                next_hop_face_id: lp.next_hop_face_id,
+                cache_policy: lp.cache_policy,
+                congestion_mark: Some(lp.congestion_mark.unwrap_or(0).saturating_add(1)),
+                side_route: lp.side_route,
+                private_answer: lp.private_answer,
+            };
+            return encode_lp_with_headers(&frag, &headers);
+        }
+        return pkt.clone();
+    }
+    let headers = LpHeaders {
+        congestion_mark: Some(1),
+        ..Default::default()
+    };
+    encode_lp_with_headers(pkt, &headers)
 }

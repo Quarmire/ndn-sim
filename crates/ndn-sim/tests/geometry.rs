@@ -10,8 +10,8 @@ use ndn_engine::builder::EngineConfig;
 use ndn_packet::Name;
 use ndn_packet::encode::InterestBuilder;
 use ndn_sim::{
-    AppSpec, DesKernel, MobilityTrace, NodeState, Obstacle, ObstructedPropagation, Position,
-    RangeThreshold, SimKernel, Simulation,
+    AppSpec, DesKernel, Obstacle, ObstructedPropagation, Position, RangeThreshold, SimKernel,
+    Simulation, WaypointMobility,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -48,26 +48,16 @@ fn los_flight() -> (bool, bool, bool) {
 
         // Flight: clear (10,0) → behind the wall (40,0) → clear again by climbing over in y (40,60):
         // the segment (0,0)→(40,60) misses the wall's y-span.
-        let mut trace = MobilityTrace::default();
-        trace.record(NodeState {
-            node: cons,
-            t_secs: 0.0,
-            position: Position::xy(10.0, 0.0),
-            velocity: None,
-        });
-        trace.record(NodeState {
-            node: cons,
-            t_secs: 10.0,
-            position: Position::xy(40.0, 0.0),
-            velocity: None,
-        });
-        trace.record(NodeState {
-            node: cons,
-            t_secs: 20.0,
-            position: Position::xy(40.0, 60.0),
-            velocity: None,
-        });
-        fabric.install_trace(&trace);
+        fabric.world().set_mobility(
+            cons,
+            Arc::new(WaypointMobility {
+                waypoints: vec![
+                    (0.0, Position::xy(10.0, 0.0)),
+                    (10.0, Position::xy(40.0, 0.0)),
+                    (20.0, Position::xy(40.0, 60.0)),
+                ],
+            }),
+        );
 
         fabric
             .route_over_radio(cons, &"/svc".parse::<Name>().unwrap())

@@ -1,0 +1,811 @@
+//! Integration tests for the overhauled `ndn-sim` core architecture and real-stack roles:
+//! - Named multi-link / multi-radio topologies & collision-free broadcast segments
+//! - Bounded per-link TX queues, tail-drop, ECN congestion marks, FIFO ordering, side backpressure
+//! - Unified ring-buffered TraceLog, explain(), and diff_traces()
+//! - Scenario & ValidationSpec correctness (overrides, EngineSpec, late-fault error, temporal modes)
+//! - First-class real-stack roles (TrustDomain, DV routing, repo/SVS, ndn-link QUIC, config-boot TCP/mcast)
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_app::EngineAppExt;
+use ndn_engine::builder::EngineConfig;
+use ndn_packet::Name;
+use ndn_packet::encode::InterestBuilder;
+use ndn_sim::roles::{
+    RoutingSpec, TrustDomain, enable_dv_mesh, mount_quic_overlay_node, mount_repo,
+    mount_svs_publisher, mount_svs_subscriber,
+};
+use ndn_sim::scenario::{AppRef, NodeRef, Scenario};
+use ndn_sim::trace::{DropCause, TraceKind, TraceLog, diff_traces};
+use ndn_sim::validate::{
+    Cmp, Fault, FlowField, Probe, Property, PropertyAgg, ScheduledFault, TemporalMode,
+    ValidationSpec, run_validation,
+};
+use ndn_sim::{
+    AppSpec, FaceProfile, LinkConfig, Position, RangeThreshold, Simulation, VirtualKernel,
+    WallClockKernel,
+};
+use ndn_transport::{SIDE_MARKER, SideClass, SideRefused, Transport};
+use tokio_util::sync::CancellationToken;
+
+fn delay_link(ms: u64) -> LinkConfig {
+    LinkConfig {
+        delay: Duration::from_millis(ms),
+        ..Default::default()
+    }
+}
+
+async fn fetch_one(
+    fabric: &ndn_sim::RunningSimulation,
+    node: ndn_sim::NodeId,
+    uri: &str,
+    lifetime: Duration,
+) -> anyhow::Result<ndn_packet::Data> {
+    let mut c = fabric
+        .engine_of(node)
+        .unwrap()
+        .app_consumer(CancellationToken::new());
+    let interest = InterestBuilder::new(Name::from_str(uri)?).lifetime(lifetime);
+    c.fetch_with(interest)
+        .await
+        .map_err(|e| anyhow::anyhow!("fetch {uri}: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Named nodes + parallel links + per-link routing & fault isolation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn named_nodes_and_parallel_links_failover() {
+    VirtualKernel::new().run(|kernel| async move {
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("client", EngineConfig::default());
+        let b = sim.add_named_node("server", EngineConfig::default());
+
+        let fast = sim.link_named(
+            "fiber",
+            a,
+            b,
+            FaceProfile::internal().with_link(delay_link(2)),
+        );
+        let backup = sim.link_named(
+            "lte",
+            a,
+            b,
+            FaceProfile::internal().with_link(delay_link(25)),
+        );
+        assert_ne!(fast, backup);
+
+        sim.add_route_via_link_with_cost(a, "/test/multi", fast, 5);
+        sim.add_route_via_link_with_cost(a, "/test/multi", backup, 50);
+        sim.add_strategy(a, "/test/multi", "multicast");
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/test/multi".into(),
+                content: Some("ok".into()),
+                freshness_ms: None,
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        assert_eq!(fabric.node_by_name("client"), Some(a));
+        assert_eq!(fabric.node_by_name("server"), Some(b));
+        assert_eq!(fabric.node_name(a).as_deref(), Some("client"));
+        assert_eq!(fabric.links_between(a, b).len(), 2);
+
+        let d1 = fetch_one(&fabric, a, "/test/multi/1", Duration::from_secs(1))
+            .await
+            .expect("fetch over fast link");
+        assert_eq!(d1.content(), Some(&Bytes::from_static(b"ok")));
+
+        // Cut only the fast link; backup parallel link keeps working.
+        fabric.set_link_up_by_id(fast, false).unwrap();
+        let d2 = fetch_one(&fabric, a, "/test/multi/2", Duration::from_secs(1))
+            .await
+            .expect("fetch over backup link after fast link cut");
+        assert_eq!(d2.content(), Some(&Bytes::from_static(b"ok")));
+
+        fabric.shutdown().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-radio media isolation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_radio_media_are_isolated() {
+    VirtualKernel::new().run(|kernel| async move {
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("gw", EngineConfig::default());
+        let b = sim.add_named_node("vhf-peer", EngineConfig::default());
+        let c = sim.add_named_node("wifi-peer", EngineConfig::default());
+
+        let prop = || {
+            Arc::new(RangeThreshold {
+                range_m: 100.0,
+                tx_power_dbm: 0.0,
+            }) as Arc<dyn ndn_sim::PropagationModel>
+        };
+        sim.add_radio_medium("vhf", prop(), None, 1);
+        sim.add_radio_medium("wifi", prop(), None, 2);
+
+        sim.attach_radio(a, "vhf", Position::xyz(0.0, 0.0, 0.0));
+        sim.attach_radio(b, "vhf", Position::xyz(10.0, 0.0, 0.0));
+        sim.attach_radio(a, "wifi", Position::xyz(0.0, 0.0, 0.0));
+        sim.attach_radio(c, "wifi", Position::xyz(10.0, 0.0, 0.0));
+
+        sim.add_radio_route_on(a, "vhf", "/vhf");
+        sim.add_radio_route_on(a, "wifi", "/wifi");
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/vhf".into(),
+                content: Some("v".into()),
+                freshness_ms: None,
+            },
+        );
+        sim.add_app(
+            c,
+            AppSpec::Producer {
+                prefix: "/wifi".into(),
+                content: Some("w".into()),
+                freshness_ms: None,
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        assert!(fabric.radio_bus_named("vhf").is_some());
+        assert!(fabric.radio_bus_named("wifi").is_some());
+
+        let dv = fetch_one(&fabric, a, "/vhf/1", Duration::from_secs(1))
+            .await
+            .expect("vhf fetch");
+        assert_eq!(dv.content(), Some(&Bytes::from_static(b"v")));
+
+        let dw = fetch_one(&fabric, a, "/wifi/1", Duration::from_secs(1))
+            .await
+            .expect("wifi fetch");
+        assert_eq!(dw.content(), Some(&Bytes::from_static(b"w")));
+
+        let events = fabric.trace().snapshot();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, TraceKind::RadioTx { medium, .. } if medium == "vhf"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, TraceKind::RadioTx { medium, .. } if medium == "wifi"))
+        );
+
+        fabric.shutdown().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounded TX queue tail-drop, ECN congestion mark, FIFO order, SideRefused::Full
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bounded_tx_queue_tail_drop_ecn_and_side_backpressure() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let trace = Arc::new(TraceLog::new());
+        // Very slow link with tiny queue (4 slots) and ECN threshold at 2.
+        let cfg = LinkConfig {
+            delay: Duration::from_millis(50),
+            jitter: Duration::ZERO,
+            loss_rate: 0.0,
+            bandwidth_bps: 80_000, // 10 KB/s => 512B frame takes ~51ms
+            queue_capacity: 4,
+            ecn_mark_threshold: Some(2),
+        };
+        let profile = FaceProfile::udp().with_link(cfg);
+        let (face_a, face_b) = ndn_sim::SimLink::pair_profiled_asymmetric_on(
+            ndn_transport::FaceId(1),
+            ndn_transport::FaceId(2),
+            &profile,
+            &profile,
+            16,
+            rt.clone(),
+            7,
+        );
+        let face_a = face_a.with_trace(Arc::clone(&trace), ndn_sim::NodeId(0), Some(0));
+        let face_b = face_b.with_trace(Arc::clone(&trace), ndn_sim::NodeId(1), Some(0));
+
+        let payload = Bytes::from(vec![0x06u8; 512]);
+        for _ in 0..12 {
+            face_a.send_bytes(payload.clone()).await.unwrap();
+        }
+        // Non-blocking forward_side refuses with Full while the TX queue is saturated;
+        // async send_side awaits room cleanly when the worker drains.
+        let mut side = vec![SIDE_MARKER; 32];
+        side[1] = 1;
+        let side_res = face_a.forward_side(Bytes::from(side), SideClass::Datagram);
+        assert!(matches!(side_res, Err(SideRefused::Full)));
+
+        // Advance virtual time so queued frames drain.
+        rt.sleep(Duration::from_secs(2)).await;
+
+        assert!(
+            face_a.link_state().tail_drops() > 0,
+            "expected tail drops on tiny queue"
+        );
+        assert!(
+            face_a.link_state().ecn_marks() > 0,
+            "expected ECN congestion marks"
+        );
+
+        let mut saw_ecn = false;
+        while let Ok(Ok(pkt)) =
+            tokio::time::timeout(Duration::from_millis(1), face_b.recv_bytes()).await
+        {
+            if let Ok(lp) = ndn_packet::lp::LpPacket::decode(pkt)
+                && lp.congestion_mark.is_some_and(|m| m > 0)
+            {
+                saw_ecn = true;
+            }
+        }
+        assert!(saw_ecn, "receiver should observe NDNLPv2 CongestionMark");
+
+        let drops = trace
+            .snapshot()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    TraceKind::PacketDrop {
+                        reason: DropCause::TailDrop,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(drops > 0, "trace should record TailDrop PacketDrop events");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified TraceLog ring buffer, CS/Face hooks, explain(), diff_traces()
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_ring_cap_explain_and_diff() {
+    let log = TraceLog::with_capacity(4);
+    for i in 0..10u64 {
+        log.record(
+            i * 1000,
+            ndn_sim::NodeId(0),
+            TraceKind::CsHit {
+                name: format!("/a/{i}"),
+            },
+        );
+    }
+    assert_eq!(log.len(), 4);
+    assert_eq!(log.dropped(), 6);
+
+    let report = log.explain(Some(ndn_sim::NodeId(0)), Some("/a"), 10);
+    assert_eq!(report.total_events, 4);
+    assert_eq!(report.cs_hits, 4);
+
+    let a = log.snapshot();
+    let mut b = a.clone();
+    b[2].kind = TraceKind::CsMiss {
+        name: "/a/8".into(),
+    };
+    let diff = diff_traces(&a, &b);
+    assert!(!diff.identical);
+    assert_eq!(diff.first_divergence_index, Some(2));
+}
+
+#[test]
+fn trace_records_cs_hits_misses_and_face_lifecycle() {
+    VirtualKernel::new().run(|kernel| async move {
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("c", EngineConfig::default());
+        let b = sim.add_named_node("p", EngineConfig::default());
+        sim.link(a, b, delay_link(5));
+        sim.add_route(a, "/cached", b);
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/cached".into(),
+                content: Some("v1".into()),
+                freshness_ms: None,
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        let _ = fetch_one(&fabric, a, "/cached/item", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let _ = fetch_one(&fabric, a, "/cached/item", Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let snap = fabric.snapshot();
+        let c_metrics = snap.nodes.iter().find(|n| n.node == a).unwrap();
+        assert!(c_metrics.cs_misses >= 1, "first Interest must miss CS");
+        assert!(c_metrics.cs_hits >= 1, "second Interest must hit CS");
+
+        let events = fabric.trace().snapshot();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, TraceKind::FaceUp { .. }))
+        );
+
+        fabric.shutdown().await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Scenario & ValidationSpec fixes (presets+override, late-fault error, temporal modes)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario_preset_override_and_validation_fixes() {
+    let toml = r#"
+[scenario]
+seed = 1
+
+[[nodes]]
+label = "client"
+[[nodes.apps]]
+app = "consumer"
+prefix = "/demo"
+count = 10
+interval_ms = 40
+
+[[nodes]]
+label = "server"
+[[nodes.apps]]
+app = "producer"
+prefix = "/demo"
+content = "hello"
+
+[[links]]
+a = "client"
+b = "server"
+face = "udp"
+delay_ms = 7
+
+[[routes]]
+node = "client"
+prefix = "/demo"
+nexthop = "server"
+"#;
+    let sc = Scenario::from_toml(toml).expect("parse named scenario with preset+override");
+    assert_eq!(sc.links[0].face.as_deref(), Some("udp"));
+    assert_eq!(sc.links[0].delay_ms, Some(7));
+
+    // Late fault must be rejected loudly instead of silently clamped.
+    let bad_spec = ValidationSpec {
+        scenario: sc.clone(),
+        duration_ms: 500,
+        faults: vec![ScheduledFault {
+            at_ms: 900,
+            fault: Fault::CutLink {
+                a: NodeRef::Name("client".into()),
+                b: NodeRef::Name("server".into()),
+            },
+        }],
+        properties: vec![],
+        kernels: vec![],
+        seeds: vec![],
+        sample_interval_ms: 100,
+        baselines: vec![],
+    };
+    let err = run_validation(&bad_spec).unwrap_err();
+    assert!(
+        err.to_string().contains("duration_ms"),
+        "expected late-fault error, got: {err}"
+    );
+
+    // Parallel seed sweep + ConvergesWithin temporal assertion passes cleanly.
+    let good_spec = ValidationSpec {
+        scenario: sc,
+        duration_ms: 600,
+        faults: vec![],
+        properties: vec![Property {
+            name: "delivery-converges".into(),
+            probe: Probe::Flow {
+                app: AppRef::Index(0),
+                field: FlowField::DeliveryRatio,
+            },
+            cmp: Cmp::Ge,
+            threshold: 0.8,
+            agg: PropertyAgg::Every,
+            min_hold_ratio: None,
+            temporal: TemporalMode::ConvergesWithin { within_ms: 250 },
+        }],
+        kernels: vec![ndn_sim::validate::CheckKernel::Virtual],
+        seeds: vec![0, 1],
+        sample_interval_ms: 100,
+        baselines: vec![],
+    };
+    let report = run_validation(&good_spec).expect("validation run");
+    assert!(
+        report.passed,
+        "expected pass, report:\n{}",
+        report.summary()
+    );
+    assert_eq!(report.runs.len(), 1);
+    assert_eq!(report.runs[0].seed_snapshots.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Real-stack roles: TrustDomain, DV routing, Repo + SVS, QUIC overlay, Config-boot TCP/mcast
+// ---------------------------------------------------------------------------
+
+#[test]
+fn real_stack_trust_domain_issues_and_verifies_data() {
+    VirtualKernel::new().run(|kernel| async move {
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("alice", EngineConfig::default());
+        let b = sim.add_named_node("bob", EngineConfig::default());
+        sim.link(a, b, delay_link(5));
+        sim.add_route(a, "/corp", b);
+
+        let fabric = sim.start().await.unwrap();
+        let mut domain = TrustDomain::new("/corp", 42).unwrap();
+        let (_signer, _cert, cert_wire) = domain.issue_node("bob").unwrap();
+        let cert_cancel = CancellationToken::new();
+        domain
+            .serve_cert_on(
+                &fabric.engine_of(b).unwrap(),
+                cert_wire,
+                cert_cancel.clone(),
+            )
+            .unwrap();
+
+        let wire = domain
+            .sign_data(
+                "bob",
+                Name::from_str("/corp/bob/hello").unwrap(),
+                b"signed-hi",
+            )
+            .await
+            .unwrap();
+        let data = ndn_packet::Data::decode(wire).unwrap();
+        assert_eq!(data.content(), Some(&Bytes::from_static(b"signed-hi")));
+        assert!(data.sig_info().is_some());
+
+        cert_cancel.cancel();
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn real_stack_dv_routing_converges_without_static_routes() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("a", EngineConfig::default());
+        let b = sim.add_named_node("b", EngineConfig::default());
+        let c = sim.add_named_node("c", EngineConfig::default());
+        sim.link(a, b, delay_link(5));
+        sim.link(b, c, delay_link(5));
+        // No static routes for /svc/alpha at all!
+        sim.add_app(
+            c,
+            AppSpec::Producer {
+                prefix: "/svc/alpha".into(),
+                content: Some("dv-ok".into()),
+                freshness_ms: None,
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        let _mesh = enable_dv_mesh(
+            &fabric,
+            "/net",
+            &[a, b, c],
+            &[(c, "/svc/alpha".to_string())],
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap();
+
+        // Wait up to 4s virtual time for DV to install /svc/alpha on node A.
+        let mut converged = false;
+        for _ in 0..40 {
+            rt.sleep(Duration::from_millis(100)).await;
+            let fib = fabric.engine_of(a).unwrap().fib().dump();
+            if fib.iter().any(|(p, _)| p.to_string() == "/svc/alpha") {
+                converged = true;
+                break;
+            }
+        }
+        assert!(
+            converged,
+            "DV failed to propagate /svc/alpha from c -> b -> a"
+        );
+
+        let data = fetch_one(&fabric, a, "/svc/alpha/1", Duration::from_secs(2))
+            .await
+            .expect("fetch via DV-learned route");
+        assert_eq!(data.content(), Some(&Bytes::from_static(b"dv-ok")));
+
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn real_stack_repo_and_svs_roles() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("pub", EngineConfig::default());
+        let b = sim.add_named_node("sub", EngineConfig::default());
+        sim.link(a, b, delay_link(5));
+        sim.add_route(a, "/repo", b);
+        sim.add_route(a, "/chat", b);
+        sim.add_route(b, "/chat", a);
+
+        let fabric = sim.start().await.unwrap();
+
+        // Mount real ndn-repo on B watching `/chat/room1`.
+        let repo = mount_repo(&fabric, b, "/repo", &["/chat/room1"], false).unwrap();
+
+        // Mount real SVS publisher on A and SVS subscriber on B.
+        let svs_sub = mount_svs_subscriber(&fabric, b, "/chat/room1", "/chat/bob")
+            .await
+            .unwrap();
+        let svs_pub = mount_svs_publisher(
+            &fabric,
+            a,
+            "/chat/room1",
+            "/chat/alice",
+            Duration::from_millis(80),
+            3,
+            Bytes::from_static(b"hello-svs"),
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..40 {
+            rt.sleep(Duration::from_millis(50)).await;
+            if svs_sub.count() > 0 {
+                break;
+            }
+        }
+        assert!(svs_pub.count() >= 1, "SVS publisher should publish updates");
+        assert!(
+            svs_sub.count() >= 1,
+            "SVS subscriber should receive published update"
+        );
+
+        svs_pub.stop();
+        svs_sub.stop();
+        repo.stop();
+        fabric.shutdown().await;
+    });
+}
+
+#[tokio::test]
+async fn real_stack_quic_overlay_between_two_forwarders() {
+    let kernel: Arc<dyn ndn_sim::SimKernel> = Arc::new(WallClockKernel::new());
+    let mut sim = Simulation::new().kernel(kernel);
+    let a = sim.add_named_node("node-a", EngineConfig::default());
+    let b = sim.add_named_node("node-b", EngineConfig::default());
+    sim.add_app(
+        b,
+        AppSpec::Producer {
+            prefix: "/sim/quic-overlay".into(),
+            content: Some("quic-ok".into()),
+            freshness_ms: None,
+        },
+    );
+    let fabric = sim.start().await.unwrap();
+
+    let loopback0 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let ov_b = mount_quic_overlay_node(
+        &fabric,
+        b,
+        2,
+        loopback0,
+        vec![],
+        ndn_link::ServePolicy::Open {
+            quotas: ndn_link::Quotas::default(),
+        },
+    )
+    .expect("bind QUIC overlay B");
+
+    let ov_a = mount_quic_overlay_node(
+        &fabric,
+        a,
+        1,
+        loopback0,
+        vec![(ov_b.fingerprint, vec![ov_b.bound])],
+        ndn_link::ServePolicy::Own,
+    )
+    .expect("bind QUIC overlay A");
+
+    let mut face_on_a = None;
+    for _ in 0..40 {
+        let rep_a = ov_a.links.report();
+        let rep_b = ov_b.links.report();
+        if let Some(path) = rep_a
+            .links
+            .iter()
+            .flat_map(|l| l.paths.iter())
+            .find(|p| p.kind == ndn_link::PathKind::Link)
+            && rep_b
+                .links
+                .iter()
+                .any(|l| l.paths.iter().any(|p| p.kind == ndn_link::PathKind::Link))
+        {
+            face_on_a = Some(path.face);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let face_id = face_on_a.unwrap_or_else(|| {
+        panic!(
+            "expected real loopback ndn-link QUIC overlay to establish Link path; a={:?} b={:?}",
+            ov_a.links.report(),
+            ov_b.links.report()
+        )
+    });
+
+    // Prove real NDN packets traverse the mounted ndn-link QUIC overlay face between forwarders.
+    let engine_a = fabric.engine_of(a).expect("engine A");
+    let prefix = Name::from_str("/sim/quic-overlay").unwrap();
+    engine_a.fib().add_nexthop(&prefix, face_id, 0);
+
+    let data = fetch_one(&fabric, a, "/sim/quic-overlay/ping", Duration::from_secs(2))
+        .await
+        .expect("expected Data over real QUIC overlay face");
+    assert_eq!(
+        data.content().map(Bytes::as_ref),
+        Some(b"quic-ok".as_slice())
+    );
+
+    ov_a.shutdown().await;
+    ov_b.shutdown().await;
+    fabric.shutdown().await;
+}
+
+#[test]
+fn config_boot_parses_tcp_peers_and_multicast_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_a = dir.path().join("a.toml");
+    let cfg_b = dir.path().join("b.toml");
+    std::fs::write(
+        &cfg_a,
+        r#"
+[forwarder]
+cs_capacity = 256
+
+[[face]]
+kind = "tcp"
+remote = "10.0.0.2:6363"
+
+[[face]]
+kind = "multicast"
+group = "224.0.23.170"
+port = 56363
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_b,
+        r#"
+[forwarder]
+cs_capacity = 256
+
+[[face]]
+kind = "tcp"
+bind = "0.0.0.0:6363"
+
+[[face]]
+kind = "multicast"
+group = "224.0.23.170"
+port = 56363
+"#,
+    )
+    .unwrap();
+
+    let toml = format!(
+        r#"
+[[nodes]]
+label = "a"
+config = "{}"
+addr = "10.0.0.1"
+
+[[nodes]]
+label = "b"
+config = "{}"
+addr = "10.0.0.2"
+
+[[routes]]
+node = "a"
+prefix = "/tcp-demo"
+nexthop = "b"
+
+"#,
+        cfg_a.display(),
+        cfg_b.display()
+    );
+    let sc = Scenario::from_toml(&toml).unwrap();
+    VirtualKernel::new().run(|kernel| async move {
+        let sim = sc.build(kernel).unwrap();
+        let fabric = sim.start().await.unwrap();
+        let a = fabric.node_by_name("a").unwrap();
+        let b = fabric.node_by_name("b").unwrap();
+
+        assert!(
+            fabric.face_between(a, b).is_some(),
+            "TCP peer face should be wired"
+        );
+        assert!(
+            fabric.radio_bus_named("mcast:224.0.23.170:56363").is_some(),
+            "multicast group segment should be wired"
+        );
+
+        let _ = fabric
+            .spawn_app(
+                b,
+                AppSpec::Producer {
+                    prefix: "/tcp-demo".into(),
+                    content: Some("tcp-ok".into()),
+                    freshness_ms: None,
+                },
+            )
+            .unwrap();
+        let d = fetch_one(&fabric, a, "/tcp-demo/1", Duration::from_secs(1))
+            .await
+            .expect("fetch over config-booted TCP peer face");
+        assert_eq!(d.content(), Some(&Bytes::from_static(b"tcp-ok")));
+
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn routing_spec_deserializes_dv_and_nlsr() {
+    let sc_dv = Scenario::from_toml(
+        r#"
+[[nodes]]
+label = "r1"
+[[nodes]]
+label = "r2"
+[[links]]
+a = "r1"
+b = "r2"
+[routing]
+protocol = "dv"
+network = "/net"
+[[routing.advertise]]
+node = "r2"
+prefix = "/svc"
+"#,
+    )
+    .unwrap();
+    assert!(matches!(sc_dv.routing, Some(RoutingSpec::Dv { .. })));
+
+    let sc_nlsr = Scenario::from_toml(
+        r#"
+[[nodes]]
+label = "r1"
+[[nodes]]
+label = "r2"
+[[links]]
+a = "r1"
+b = "r2"
+[routing]
+protocol = "nlsr"
+network = "/net"
+"#,
+    )
+    .unwrap();
+    assert!(matches!(sc_nlsr.routing, Some(RoutingSpec::Nlsr { .. })));
+}

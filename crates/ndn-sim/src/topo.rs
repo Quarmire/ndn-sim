@@ -19,12 +19,14 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::scenario::{KernelSpec, NodeSpec, RouteSpec, Scenario, ScenarioLink};
+use anyhow::{Result, bail};
 
-/// A scenario shell with `n` labelled nodes on the deterministic DES kernel and no links yet.
+use crate::scenario::{KernelSpec, NodeRef, NodeSpec, RouteSpec, Scenario, ScenarioLink};
+
+/// A scenario shell with `n` labelled nodes on the deterministic virtual kernel and no links yet.
 fn nodes(n: usize) -> Scenario {
     Scenario {
-        kernel: KernelSpec::Des { epoch_ns: None },
+        kernel: KernelSpec::Virtual { epoch_ns: None },
         nodes: (0..n)
             .map(|i| NodeSpec {
                 label: Some(format!("n{i}")),
@@ -38,10 +40,33 @@ fn nodes(n: usize) -> Scenario {
 /// A 1 ms wired link between two node indices.
 fn link(a: usize, b: usize) -> ScenarioLink {
     ScenarioLink {
-        a,
-        b,
-        delay_ms: 1,
+        a: NodeRef::Index(a),
+        b: NodeRef::Index(b),
+        delay_ms: Some(1),
         ..Default::default()
+    }
+}
+
+/// Single canonical topology generator dispatcher (reused by `ndn-lab gen`).
+pub fn generate(
+    shape: &str,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    p: f64,
+    seed: u64,
+) -> Result<Scenario> {
+    match shape {
+        "line" => Ok(line(n)),
+        "ring" => Ok(ring(n)),
+        "star" => Ok(star(n)),
+        "grid" => Ok(grid(rows, cols)),
+        "mesh" | "full-mesh" | "full_mesh" => Ok(full_mesh(n)),
+        "tree" => Ok(tree(n, 2)),
+        "random" => Ok(random(n, p, seed)),
+        other => bail!(
+            "unknown topology shape {other:?} (expected: line, ring, star, grid, mesh, tree, random)"
+        ),
     }
 }
 
@@ -152,8 +177,14 @@ pub fn add_routes_toward(scenario: &mut Scenario, prefix: &str, dest: usize) {
     // Adjacency from the undirected links.
     let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
     for l in &scenario.links {
-        adj.entry(l.a).or_default().push(l.b);
-        adj.entry(l.b).or_default().push(l.a);
+        let Ok(a) = l.a.resolve(&scenario.nodes) else {
+            continue;
+        };
+        let Ok(b) = l.b.resolve(&scenario.nodes) else {
+            continue;
+        };
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
     }
     // BFS from dest; `next_hop[v]` = the neighbour of v on the shortest path toward dest.
     let mut next_hop: HashMap<usize, usize> = HashMap::new();
@@ -171,12 +202,16 @@ pub fn add_routes_toward(scenario: &mut Scenario, prefix: &str, dest: usize) {
     }
     for (node, nexthop) in next_hop {
         scenario.routes.push(RouteSpec {
-            node,
+            node: NodeRef::Index(node),
             prefix: prefix.to_string(),
-            nexthop,
+            nexthop: Some(NodeRef::Index(nexthop)),
+            link: None,
+            cost: 10,
         });
     }
-    scenario.routes.sort_by_key(|r| (r.node, r.nexthop));
+    scenario
+        .routes
+        .sort_by(|a, b| (&a.node, &a.nexthop).cmp(&(&b.node, &b.nexthop)));
 }
 
 // --- a tiny deterministic PRNG (splitmix64) so `random` needs no `rand` dependency ---
@@ -238,8 +273,11 @@ mod tests {
         }
         let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
         for l in &s.links {
-            adj.entry(l.a).or_default().push(l.b);
-            adj.entry(l.b).or_default().push(l.a);
+            let (NodeRef::Index(a), NodeRef::Index(b)) = (&l.a, &l.b) else {
+                panic!("topo generator emits index NodeRefs");
+            };
+            adj.entry(*a).or_default().push(*b);
+            adj.entry(*b).or_default().push(*a);
         }
         let mut seen = vec![false; n];
         seen[0] = true;
@@ -304,9 +342,12 @@ mod tests {
         assert_eq!(s.routes.len(), 4);
         // On a line toward 0, node k's next hop is k-1.
         for r in &s.routes {
+            let NodeRef::Index(node) = r.node else {
+                panic!("expected index node");
+            };
             assert_eq!(
                 r.nexthop,
-                r.node - 1,
+                Some(NodeRef::Index(node - 1)),
                 "line routes point one hop toward the destination"
             );
             assert_eq!(r.prefix, "/demo");

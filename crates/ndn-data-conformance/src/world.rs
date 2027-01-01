@@ -27,7 +27,8 @@ use crate::invite::{
     GrantLog, InviteCode, InviteFailure, InviteJoined, InviteOffer, InviteShort, InviteShortError,
     JoinedList, LinkCall,
 };
-use crate::provider::{Certs, DeviceSpec, Grants, Image, NodeRole, Provider, Tally};
+use crate::new_reference::NewReference;
+use crate::provider::{Certs, DeviceSpec, Grants, Image, NodeRole, Tally};
 use crate::report::{Cost, Measure};
 use crate::spaces::{SpaceEntry, Spaces};
 
@@ -332,7 +333,7 @@ impl Net {
             labels.push(node_profile.label.clone());
             let node = sim.add_node_profile(node_profile);
             debug_assert_eq!(node, spec.node);
-            match plan.faults {
+            let _ = match plan.faults {
                 None => sim.link(node, hub_node, LinkConfig::lan()),
                 // ndf's direct connection is an ndn-link QUIC stream face, and its fault layer
                 // sits on that face: whole packets meet the faults, none is cut into NDNLPv2
@@ -350,7 +351,7 @@ impl Net {
                         .with_link(LinkConfig::lan())
                         .with_persistency(ndn_transport::FacePersistency::Permanent),
                 ),
-            }
+            };
             sim.add_route(node, "/", hub_node);
             sim.add_route(hub_node, "/", node);
             specs.push(spec);
@@ -843,7 +844,7 @@ pub struct World {
     spaces: RefCell<Vec<Option<Arc<dyn Spaces>>>>,
     /// For each device, the device it holds a stolen key of (a thief).
     victims: Vec<Option<Dev>>,
-    provider: Arc<dyn Provider>,
+    provider: Arc<NewReference>,
     gestures: Cell<u64>,
     converge: Cell<Option<Duration>>,
     reported_from: Cell<Option<Mark>>,
@@ -856,7 +857,7 @@ impl World {
     pub async fn build(
         kernel: Arc<dyn SimKernel>,
         plan: &Plan,
-        provider: Arc<dyn Provider>,
+        provider: Arc<NewReference>,
     ) -> anyhow::Result<World> {
         let net = Net::start(kernel, plan, provider.node_profile(NodeRole::Hub), |spec| {
             provider.node_profile(NodeRole::Device(spec))
@@ -913,7 +914,7 @@ impl World {
     }
 
     /// The owner reports `device` lost at `since` (by `by`'s clock), and `by`, the namespace's
-    /// root device, suspects its key from now on (see [`Provider::suspect`]).
+    /// root device, suspects its key from now on (see [`NewReference::suspect`]).
     pub async fn suspect(&self, by: Dev, device: Dev, since: Timestamp) -> Result<(), Failure> {
         self.provider
             .suspect(
@@ -927,7 +928,7 @@ impl World {
     }
 
     /// `by`, holding the namespace's authority, revokes `device`'s key with a cut at what `by`
-    /// first verified before `lost` (see [`Provider::revoke`]), and the new trust-context
+    /// first verified before `lost` (see [`NewReference::revoke`]), and the new trust-context
     /// version reaches every node ([`spread_all`](Self::spread_all)). Returns the entries of the
     /// key `by` held but left out of the cut, by full name.
     pub async fn revoke(
@@ -962,7 +963,7 @@ impl World {
     }
 
     /// `by`, holding the namespace's authority, revokes `device`'s key with a cut listing exactly
-    /// `exact` (see [`Provider::revoke_listing`]), and the new trust-context version reaches
+    /// `exact` (see [`NewReference::revoke_listing`]), and the new trust-context version reaches
     /// every node.
     pub async fn revoke_listing(
         &self,
@@ -993,7 +994,7 @@ impl World {
             .map_err(|e| Failure::new(format!("revoke failed: {e:#}")))
     }
 
-    /// The newest trust-context versions reach `d`'s node (see [`Provider::spread`]).
+    /// The newest trust-context versions reach `d`'s node (see [`NewReference::spread`]).
     pub async fn spread(&self, d: Dev) -> Result<(), Failure> {
         self.spread_to(self.net.spec(d).node).await
     }
@@ -1018,7 +1019,7 @@ impl World {
     }
 
     /// `by`, holding the namespace's authority, re-admits exactly the packet `full` (see
-    /// [`Provider::readmit_name`]), and the new trust-context version reaches every node.
+    /// [`NewReference::readmit_name`]), and the new trust-context version reaches every node.
     pub async fn readmit_name(&self, by: Dev, full: &Name) -> Result<(), Failure> {
         self.provider
             .readmit_name(&self.net.fabric, self.net.spec(by), full)
@@ -1028,7 +1029,7 @@ impl World {
     }
 
     /// `by`, the namespace's root device, ends the keys whose authority over data ended without
-    /// a revocation (see [`Provider::end_keys`]), and the new trust-context versions reach every
+    /// a revocation (see [`NewReference::end_keys`]), and the new trust-context versions reach every
     /// node. Returns the keys it ended.
     pub async fn end_keys(&self, by: Dev) -> Result<Vec<Name>, Failure> {
         let ended = self
@@ -1040,7 +1041,7 @@ impl World {
         Ok(ended)
     }
 
-    /// `d`'s data layer stops, keeping what it stored (see [`Provider::stop`]);
+    /// `d`'s data layer stops, keeping what it stored (see [`NewReference::stop`]);
     /// [`spaces`](Self::spaces) and [`at`](Self::at) have none for it until
     /// [`restart`](Self::restart).
     pub async fn stop(&self, d: Dev) -> Result<(), Failure> {
@@ -1052,7 +1053,7 @@ impl World {
         Ok(())
     }
 
-    /// `d`'s stopped data layer starts again on what it stored (see [`Provider::restart`]);
+    /// `d`'s stopped data layer starts again on what it stored (see [`NewReference::restart`]);
     /// [`spaces`](Self::spaces) answers the new run's spaces, which this returns.
     pub async fn restart(&self, d: Dev) -> Result<Arc<dyn Spaces>, Failure> {
         let started = self
@@ -1065,7 +1066,7 @@ impl World {
     }
 
     /// The thief `thief` takes the device whose key it holds, storage and all (see
-    /// [`Provider::steal`]): [`spaces`](Self::spaces) answers its spaces from now on.
+    /// [`NewReference::steal`]): [`spaces`](Self::spaces) answers its spaces from now on.
     pub async fn steal(&self, thief: Dev) -> Result<(), Failure> {
         let victim = self.victims[thief.0]
             .unwrap_or_else(|| panic!("device {} of the plan is no thief", thief.0));
@@ -1082,7 +1083,7 @@ impl World {
         Ok(())
     }
 
-    /// `d` crashes and starts again on what its store kept (see [`Provider::crash`]);
+    /// `d` crashes and starts again on what its store kept (see [`NewReference::crash`]);
     /// [`spaces`](Self::spaces) answers the new run's spaces, which this returns.
     pub async fn crash(&self, d: Dev) -> Result<Arc<dyn Spaces>, Failure> {
         let started = self
@@ -1094,7 +1095,7 @@ impl World {
         Ok(started)
     }
 
-    /// A copy of what `d`'s store holds now (see [`Provider::image`]).
+    /// A copy of what `d`'s store holds now (see [`NewReference::image`]).
     pub async fn image(&self, d: Dev) -> Result<Image, Failure> {
         self.provider
             .image(&self.net.fabric, self.net.spec(d))
@@ -1102,7 +1103,7 @@ impl World {
             .map_err(|e| Failure::new(format!("cannot image the store: {e:#}")))
     }
 
-    /// `d` starts again on `image` in place of its store (see [`Provider::restore`]);
+    /// `d` starts again on `image` in place of its store (see [`NewReference::restore`]);
     /// [`spaces`](Self::spaces) answers the new run's spaces, which this returns.
     pub async fn restore(&self, d: Dev, image: Image) -> Result<Arc<dyn Spaces>, Failure> {
         let started = self
@@ -1114,7 +1115,7 @@ impl World {
         Ok(started)
     }
 
-    /// `d`'s store holds its flush (`on`) or lets it return again (see [`Provider::block_flush`]).
+    /// `d`'s store holds its flush (`on`) or lets it return again (see [`NewReference::block_flush`]).
     pub async fn block_flush(&self, d: Dev, on: bool) -> Result<(), Failure> {
         self.provider
             .block_flush(&self.net.fabric, self.net.spec(d), on)
@@ -1123,7 +1124,7 @@ impl World {
     }
 
     /// `d`'s process is killed and starts again on what its store accepted, flushed or not (see
-    /// [`Provider::kill`]); [`spaces`](Self::spaces) answers the new run's spaces, which this
+    /// [`NewReference::kill`]); [`spaces`](Self::spaces) answers the new run's spaces, which this
     /// returns.
     pub async fn kill(&self, d: Dev) -> Result<Arc<dyn Spaces>, Failure> {
         let started = self
@@ -1136,7 +1137,7 @@ impl World {
     }
 
     /// `d`'s store fails every flush with `reason`, or flushes again with `None` (see
-    /// [`Provider::fail_flush`]).
+    /// [`NewReference::fail_flush`]).
     pub async fn fail_flush(&self, d: Dev, reason: Option<&str>) -> Result<(), Failure> {
         self.provider
             .fail_flush(&self.net.fabric, self.net.spec(d), reason)
@@ -1145,7 +1146,7 @@ impl World {
     }
 
     /// `d`, a copy of a key, signs `bytes` at `path` of `space` as its entry number `seq` (see
-    /// [`Provider::sign_at`]).
+    /// [`NewReference::sign_at`]).
     pub async fn sign_at(
         &self,
         d: Dev,
@@ -1161,7 +1162,7 @@ impl World {
     }
 
     /// `by`, holding the namespace's authority, re-admits `entry` of `from`'s log exactly (see
-    /// [`Provider::readmit_entry`]), and the new trust-context version reaches every node.
+    /// [`NewReference::readmit_entry`]), and the new trust-context version reaches every node.
     pub async fn readmit_entry(
         &self,
         by: Dev,
@@ -1180,7 +1181,7 @@ impl World {
         self.spread_all().await
     }
 
-    /// `d` renews its certificate (see [`Provider::renew`]).
+    /// `d` renews its certificate (see [`NewReference::renew`]).
     pub async fn renew(&self, d: Dev) -> Result<(), Failure> {
         self.provider
             .renew(&self.net.fabric, self.net.spec(d))
@@ -1188,7 +1189,7 @@ impl World {
             .map_err(|e| Failure::new(format!("renew failed: {e:#}")))
     }
 
-    /// `which` certificates of `d`'s key expire (see [`Provider::expire`]).
+    /// `which` certificates of `d`'s key expire (see [`NewReference::expire`]).
     pub async fn expire(&self, d: Dev, which: Certs) -> Result<(), Failure> {
         self.provider
             .expire(&self.net.fabric, self.net.spec(d), which)
@@ -1196,7 +1197,7 @@ impl World {
             .map_err(|e| Failure::new(format!("cannot let the certificates expire: {e:#}")))
     }
 
-    /// `by` makes a recovery kit for its namespace (see [`Provider::recovery_kit`]), and the new
+    /// `by` makes a recovery kit for its namespace (see [`NewReference::recovery_kit`]), and the new
     /// trust-context version reaches every node.
     pub async fn recovery_kit(&self, by: Dev) -> Result<(), Failure> {
         self.provider
@@ -1207,7 +1208,7 @@ impl World {
     }
 
     /// `by` recovers its namespace with the kit after its root was compromised (see
-    /// [`Provider::recover`]), and the new trust-context versions reach every node.
+    /// [`NewReference::recover`]), and the new trust-context versions reach every node.
     pub async fn recover(&self, by: Dev) -> Result<(), Failure> {
         self.provider
             .recover(&self.net.fabric, self.net.spec(by))
@@ -1216,7 +1217,7 @@ impl World {
         self.spread_all().await
     }
 
-    /// `by` makes a one-use offer of `space` and returns its code (see [`Provider::offer`]).
+    /// `by` makes a one-use offer of `space` and returns its code (see [`NewReference::offer`]).
     /// One gesture: the owner offers.
     pub async fn offer(
         &self,
@@ -1231,7 +1232,7 @@ impl World {
             .map_err(|e| Failure::new(format!("offer failed: {e:#}")))
     }
 
-    /// `by`, the device that made `offer`, closes it (see [`Provider::close_offer`]). One
+    /// `by`, the device that made `offer`, closes it (see [`NewReference::close_offer`]). One
     /// gesture: the owner closes.
     pub async fn close_offer(&self, by: Dev, offer: &Name) -> Result<(), Failure> {
         self.gesture();
@@ -1241,7 +1242,7 @@ impl World {
             .map_err(|e| Failure::new(format!("close_offer failed: {e:#}")))
     }
 
-    /// `d` joins by `code` (its link, its words or its short line; see [`Provider::join`]): one
+    /// `d` joins by `code` (its link, its words or its short line; see [`NewReference::join`]): one
     /// gesture, the joiner's. A refusal by `d`'s device is answered as an [`InviteFailure`], for
     /// a case that expects one.
     pub async fn join(
@@ -1329,7 +1330,7 @@ impl World {
             .await
     }
 
-    /// `d`'s host adopts the anchor link `link` (see [`Provider::adopt`]): one gesture, the
+    /// `d`'s host adopts the anchor link `link` (see [`NewReference::adopt`]): one gesture, the
     /// adopter's. A refusal of the link is answered as why, for a case that expects one.
     pub async fn adopt(&self, d: Dev, link: &str) -> Result<Result<(), String>, Failure> {
         self.gesture();
@@ -1347,7 +1348,7 @@ impl World {
     }
 
     /// What `at`'s forwarder — its node's validator, which judges every packet it forwards —
-    /// says of the packet `from` stores under `name` (see [`Provider::forwarder_verdict`]):
+    /// says of the packet `from` stores under `name` (see [`NewReference::forwarder_verdict`]):
     /// `Ok` when it accepts it, else why not. Looking costs no gesture.
     pub async fn forwarder_verdict(
         &self,
@@ -1367,30 +1368,30 @@ impl World {
     }
 
     /// The octets of the pieces `d` stores under `prefix`, a collection or a version's name (see
-    /// [`Provider::stored`]).
+    /// [`NewReference::stored`]).
     pub fn stored(&self, d: Dev, prefix: &Name) -> u64 {
         self.provider.stored(self.net.spec(d), prefix)
     }
 
     /// How many pieces of `version` (chunks and manifest nodes, not its log entry) `d` stores
-    /// (see [`Provider::pieces_stored`]).
+    /// (see [`NewReference::pieces_stored`]).
     pub fn pieces_stored(&self, d: Dev, version: &Name) -> u64 {
         self.provider.pieces_stored(self.net.spec(d), version)
     }
 
-    /// The signatures `d`'s data layer has made, cumulative (see [`Provider::signed_by`]).
+    /// The signatures `d`'s data layer has made, cumulative (see [`NewReference::signed_by`]).
     pub fn signed_by(&self, d: Dev) -> u64 {
         self.provider.signed_by(self.net.spec(d))
     }
 
     /// The seal-key grants `d`'s data layer has asked for and answered, cumulative (see
-    /// [`Provider::grants`]).
+    /// [`NewReference::grants`]).
     pub fn grants(&self, d: Dev) -> Grants {
         self.provider.grants(self.net.spec(d))
     }
 
     /// What `d`'s host was told of its link grants, and what its layer lists now (see
-    /// [`Provider::link_grants`]). A read, not a gesture.
+    /// [`NewReference::link_grants`]). A read, not a gesture.
     pub async fn link_grants(&self, d: Dev) -> Result<GrantLog, Failure> {
         self.provider
             .link_grants(&self.net.fabric, self.net.spec(d))
@@ -1399,7 +1400,7 @@ impl World {
     }
 
     /// The folders `d`'s layer lists as joined, and the generation of that list (see
-    /// [`Provider::joined_folders`]). A read, not a gesture.
+    /// [`NewReference::joined_folders`]). A read, not a gesture.
     pub async fn joined_folders(&self, d: Dev) -> Result<JoinedList, Failure> {
         self.provider
             .joined_folders(&self.net.fabric, self.net.spec(d))
@@ -1407,7 +1408,7 @@ impl World {
             .map_err(|e| Failure::new(format!("joined_folders failed: {e:#}")))
     }
 
-    /// The digest of `d`'s own key, which a grant to `d` names (see [`Provider::link_key`]).
+    /// The digest of `d`'s own key, which a grant to `d` names (see [`NewReference::link_key`]).
     pub async fn link_key(&self, d: Dev) -> Result<[u8; 32], Failure> {
         self.provider
             .link_key(&self.net.fabric, self.net.spec(d))
@@ -1416,7 +1417,7 @@ impl World {
     }
 
     /// What `d`'s host was asked of its link layer in introductions, in order (see
-    /// [`Provider::link_calls`]). A read, not a gesture.
+    /// [`NewReference::link_calls`]). A read, not a gesture.
     pub async fn link_calls(&self, d: Dev) -> Result<Vec<LinkCall>, Failure> {
         self.provider
             .link_calls(&self.net.fabric, self.net.spec(d))
@@ -1425,7 +1426,7 @@ impl World {
     }
 
     /// `d`, a person let go of `space`, takes the members record `record` its inviter told it
-    /// of (see [`Provider::take_departure`]): one gesture, the person's host; `from` is the
+    /// of (see [`NewReference::take_departure`]): one gesture, the person's host; `from` is the
     /// device that told it (the inviter's host). A refusal by `d`'s device is answered as an
     /// [`InviteFailure`], for a case that expects one.
     pub async fn take_departure(
@@ -1455,7 +1456,7 @@ impl World {
         }
     }
 
-    /// `d`'s host ends the grant of `key` for `space` (see [`Provider::end_grant_in`]): whether
+    /// `d`'s host ends the grant of `key` for `space` (see [`NewReference::end_grant_in`]): whether
     /// there was an entry to end. A read of the host's own state, not a gesture.
     pub async fn end_grant_in(
         &self,
@@ -1469,7 +1470,7 @@ impl World {
             .map_err(|e| Failure::new(format!("end_grant_in failed: {e:#}")))
     }
 
-    /// `d`'s host ends every grant of `key` (see [`Provider::end_grant`]): whether there was an
+    /// `d`'s host ends every grant of `key` (see [`NewReference::end_grant`]): whether there was an
     /// entry to end.
     pub async fn end_grant(&self, d: Dev, key: &[u8; 32]) -> Result<bool, Failure> {
         self.provider
@@ -1478,20 +1479,20 @@ impl World {
             .map_err(|e| Failure::new(format!("end_grant failed: {e:#}")))
     }
 
-    /// What the short code `line` reads as (see [`Provider::short_read`]); pure, asks no
+    /// What the short code `line` reads as (see [`NewReference::short_read`]); pure, asks no
     /// device.
     pub fn short_read(&self, line: &str) -> Result<InviteShort, InviteShortError> {
         self.provider.short_read(line)
     }
 
-    /// The line a short code is written as (see [`Provider::short_write`]).
+    /// The line a short code is written as (see [`NewReference::short_write`]).
     pub fn short_write(&self, short: &InviteShort) -> Result<String, InviteShortError> {
         self.provider.short_write(short)
     }
 
     /// From now on `d`'s node answers Interests under `prefix` with the packet that answers it
     /// now, fetched fresh, its last octet (its signature's) flipped (see
-    /// [`Provider::replay_altered`]). Every forwarder's cache is then emptied under `prefix`, so
+    /// [`NewReference::replay_altered`]). Every forwarder's cache is then emptied under `prefix`, so
     /// the genuine copy `d` fetched answers nobody.
     pub async fn replay_altered(&self, d: Dev, prefix: &Name) -> Result<(), Failure> {
         self.provider
@@ -1502,7 +1503,7 @@ impl World {
         Ok(())
     }
 
-    /// `d`'s live channels (see [`Provider::channels`]), attached on first ask.
+    /// `d`'s live channels (see [`NewReference::channels`]), attached on first ask.
     pub async fn channels(&self, d: Dev) -> Result<Arc<dyn Channels>, Failure> {
         self.provider
             .channels(&self.net.fabric, self.net.spec(d))
@@ -1510,28 +1511,28 @@ impl World {
             .map_err(|e| Failure::new(format!("cannot attach channels: {e:#}")))
     }
 
-    /// The codec of the records that cross an attach link (see [`Provider::attach_records`]).
+    /// The codec of the records that cross an attach link (see [`NewReference::attach_records`]).
     pub fn attach_records(&self) -> Result<Arc<dyn crate::attach::AttachRecords>, Failure> {
         self.provider
             .attach_records()
             .map_err(|e| Failure::new(format!("no attach records: {e:#}")))
     }
 
-    /// The pairing code and its records (see [`Provider::pair_records`]).
+    /// The pairing code and its records (see [`NewReference::pair_records`]).
     pub fn pair_records(&self) -> Result<Arc<dyn crate::pair::PairRecords>, Failure> {
         self.provider
             .pair_records()
             .map_err(|e| Failure::new(format!("no pairing records: {e:#}")))
     }
 
-    /// `d`'s own signing key, as a hostile program on it holds it (see [`Provider::signer`]).
+    /// `d`'s own signing key, as a hostile program on it holds it (see [`NewReference::signer`]).
     pub fn signer(&self, d: Dev) -> Result<Arc<dyn Signer>, Failure> {
         self.provider
             .signer(self.net.spec(d))
             .map_err(|e| Failure::new(format!("no key: {e:#}")))
     }
 
-    /// The name of every packet `d`'s data layer stores (see [`Provider::stored_names`]).
+    /// The name of every packet `d`'s data layer stores (see [`NewReference::stored_names`]).
     pub fn stored_names(&self, d: Dev) -> Result<Vec<Name>, Failure> {
         self.provider
             .stored_names(self.net.spec(d))
@@ -1602,7 +1603,7 @@ impl World {
     }
 
     /// `d`'s process is killed and its writer authority starts again on `image`, or on what it
-    /// left ([`Provider::restart_policy`]); ask [`policy`](Self::policy),
+    /// left ([`NewReference::restart_policy`]); ask [`policy`](Self::policy),
     /// [`access`](Self::access) and [`notices`](Self::notices) again.
     pub async fn restart_policy(&self, d: Dev, image: Option<Image>) -> Result<(), Failure> {
         self.provider
@@ -1612,7 +1613,7 @@ impl World {
     }
 
     /// RK2: `by`, its namespace's root device, makes and certifies a new code-3 key `E′` of
-    /// its person (see [`Provider::rotate_enc`]); the next revocation by `by` lists it. Returns
+    /// its person (see [`NewReference::rotate_enc`]); the next revocation by `by` lists it. Returns
     /// its Name.
     pub async fn rotate_enc(&self, by: Dev) -> Result<Name, Failure> {
         self.provider

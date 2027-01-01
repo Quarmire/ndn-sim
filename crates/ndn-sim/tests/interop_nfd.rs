@@ -28,7 +28,7 @@ use std::time::Duration;
 use ndn_app::{AppError, EngineAppExt};
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, name};
-use ndn_sim::{RealTimeKernel, SimKernel, Simulation};
+use ndn_sim::{SimKernel, Simulation, WallClockKernel};
 use tokio_util::sync::CancellationToken;
 
 struct Reaper(Vec<Child>);
@@ -146,7 +146,7 @@ async fn nfd_best_route_nacks_noroute_and_we_surface_it() {
         return;
     };
 
-    let mut sim = Simulation::new().kernel(RealTimeKernel::new() as Arc<dyn SimKernel>);
+    let mut sim = Simulation::new().kernel(Arc::new(WallClockKernel::new()) as Arc<dyn SimKernel>);
     let node = sim.add_node(ndn_engine::builder::EngineConfig::default());
     let fabric = sim.start().await.unwrap();
     let face = fabric
@@ -276,7 +276,8 @@ async fn differential_ndn_rs_relay_vs_nfd_forwarder_agree() {
         return;
     };
     let received_foreign = {
-        let mut sim = Simulation::new().kernel(RealTimeKernel::new() as Arc<dyn SimKernel>);
+        let mut sim =
+            Simulation::new().kernel(Arc::new(WallClockKernel::new()) as Arc<dyn SimKernel>);
         let (c, p) = (
             sim.add_node(ndn_engine::builder::EngineConfig::default()),
             sim.add_node(ndn_engine::builder::EngineConfig::default()),

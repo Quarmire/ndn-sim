@@ -12,7 +12,8 @@ use std::time::Duration;
 use ndn_app::EngineAppExt;
 use ndn_engine::builder::EngineConfig;
 use ndn_packet::name;
-use ndn_sim::{EventKind, FabricControl, LinkConfig, NodeProfile, Simulation};
+use ndn_sim::trace::TraceKind;
+use ndn_sim::{LinkConfig, NodeProfile, Simulation};
 use tokio_util::sync::CancellationToken;
 
 /// The slice-1 deliverable: a running fabric is controllable at runtime — spawn a node,
@@ -25,10 +26,6 @@ async fn fabric_control_spawn_connect_route_remove_and_topology() {
     let b = sim.add_node(EngineConfig::default());
     sim.link(a, b, LinkConfig::lan());
     let fabric = sim.start().await.unwrap();
-
-    // The fabric is drivable through the object-safe control trait (the seam GUI/MCP use).
-    let ctrl: &dyn FabricControl = &fabric;
-    assert_eq!(ctrl.nodes(), 2);
 
     assert_eq!(fabric.nodes(), 2);
     let topo = fabric.topology();
@@ -64,17 +61,19 @@ async fn fabric_control_spawn_connect_route_remove_and_topology() {
     assert_eq!(fabric.nodes(), 2);
     assert!(fabric.face_between(b, c).is_none());
 
-    // The tracer captured engine FaceUp events (links bring faces up) + control events.
-    let events = fabric.tracer().events();
+    // The unified trace captured engine FaceUp events + live NodeSpawn control events.
+    let events = fabric.trace().snapshot();
     assert!(
-        events.iter().any(|e| e.kind == EventKind::FaceUp),
-        "tracer must capture engine FaceUp events from links"
+        events
+            .iter()
+            .any(|e| matches!(e.kind, TraceKind::FaceUp { .. })),
+        "trace must capture engine FaceUp events from links"
     );
     assert!(
         events
             .iter()
-            .any(|e| e.kind == EventKind::Custom("node-spawn".into())),
-        "tracer must capture the live spawn"
+            .any(|e| matches!(&e.kind, TraceKind::NodeSpawn { label } if label == "edge")),
+        "trace must capture the live spawn"
     );
 
     fabric.shutdown().await;

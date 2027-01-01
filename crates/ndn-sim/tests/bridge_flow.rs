@@ -28,6 +28,7 @@ async fn foreign_flow_experiences_configured_loss_and_delay() {
             jitter: Duration::ZERO,
             loss_rate: 0.0,
             bandwidth_bps: 0,
+            ..Default::default()
         };
         let cancel = CancellationToken::new();
         let relay = fabric
@@ -65,6 +66,7 @@ async fn foreign_flow_experiences_configured_loss_and_delay() {
         jitter: Duration::ZERO,
         loss_rate: 0.4,
         bandwidth_bps: 0,
+        ..Default::default()
     };
     let cancel = CancellationToken::new();
     let relay = fabric
@@ -116,6 +118,7 @@ async fn foreign_flow_is_bidirectional() {
         jitter: Duration::ZERO,
         loss_rate: 0.0,
         bandwidth_bps: 0,
+        ..Default::default()
     };
     let cancel = CancellationToken::new();
     let relay = fabric

@@ -1,10 +1,6 @@
 name: CI — ndn-sim
 
-# Path-deps ndn-rs + ndn-ext + ndn-radio + ndn-radio-drivers + ndn-repo + the private
-# flotilla (Keel calculus) via ../ → sibling checkouts. flotilla is private, so its checkout
-# needs a PAT. Cargo resolves every path dep's manifest even when its feature is off, so
-# flotilla must be checked out although only `--features keel` compiles it.
-#
+# Path-deps ndn-rs + ndn-ext + ndn-radio + ndn-radio-drivers + ndn-repo via ../ sibling checkouts.
 # Every sibling pin below must contain the APIs ndn-sim builds against — bump them together.
 
 on:
@@ -24,30 +20,23 @@ env:
 
 jobs:
   core:
-    name: sim (fmt / clippy / test / doc)
+    name: sim (fmt / clippy / test / checks / conformance / doc)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: { path: ndn-sim }
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "eee45ad581f7311f2ba637a7c78fa1a361b1da2b", path: ndn-rs } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "daa4c1d29b549a91e36c365627569798a8de1c85", path: ndn-rs } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "527f0da310deb2958538abdcdd068def0a1b7cf2", path: ndn-ext } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "f4bab11ef7799022c4712cea6bf57629566b315b", path: ndn-ext } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "985cd9d70ce0664c6b622da29545c6aa2cd0448c", path: ndn-radio-drivers } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "75944cb6d276bb2a47ae0062afa499fa8f1fc781", path: ndn-radio-drivers } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "e4961e83d42b36dfa9723d4ab76f86dc99b35830", path: ndn-radio } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "1525e3c219f0c3f37cba1b2c504606e20cd448c7", path: ndn-radio } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "cc59f81d33935f7b58b506a231e87fb5efe14ece", path: ndn-repo } # pinned sibling; bump deliberately
-      # flotilla is PRIVATE (the Keel/Waterline content-calculus ndn-sim consumes).
-      # A cross-repo private checkout needs a token: create a fine-grained PAT with
-      # read access to Quarmire/flotilla and add it as the FLOTILLA_TOKEN secret.
+        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "5db2f82e8cf6cec099f4452fe5b28ed62b2a8885", path: ndn-repo } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with:
-          repository: "${{ github.repository_owner }}/flotilla"
-          ref: "ccf5591375524871919f974547047afa45e3a6dd" # pinned sibling; bump deliberately
-          path: flotilla
-          token: ${{ secrets.FLOTILLA_TOKEN }}
+        with: { repository: "${{ github.repository_owner }}/ndn-fwd", ref: "48599d87a6911f542ee2e262965a5432598329d7", path: ndn-fwd } # pinned sibling; bump deliberately
       - uses: dtolnay/rust-toolchain@stable
         with: { components: rustfmt, clippy }
       - uses: actions/cache@v4
@@ -58,35 +47,39 @@ jobs:
             ndn-sim/target
           key: ${{ runner.os }}-cargo-sim-${{ hashFiles('ndn-sim/**/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-cargo-sim-
-      # Scope fmt to ndn-sim's own members: `cargo fmt --all` also formats the
-      # sibling path deps (ndn-rs / ndn-ext / flotilla), which aren't this repo's.
+      # Scope fmt to ndn-sim's own members: `cargo fmt --all` also formats sibling path deps.
       - name: Format (ndn-sim members)
         working-directory: ndn-sim
         run: |
           PKGS=$(cargo metadata --no-deps --format-version 1 \
             | python3 -c "import json,sys;print(' '.join('-p '+p['name'] for p in json.load(sys.stdin)['packages']))")
           cargo fmt $PKGS -- --check
-      # --workspace covers the core simulator AND ndn-sim-studies; --all-features adds keel,
-      # mavlink and the ndn-lab binary so no feature-gated code rots unbuilt.
       - name: Lint
         working-directory: ndn-sim
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Lint (default features — the flotilla-free core build)
-        working-directory: ndn-sim
-        run: cargo clippy -p ndn-sim --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         working-directory: ndn-sim
-        run: cargo test --workspace --all-features
-      # The rustdoc is the crate's manual; broken intra-doc links fail the build.
+        run: cargo test --workspace
+      - name: Validation checks (ndn-lab check)
+        working-directory: ndn-sim
+        run: |
+          for spec in crates/ndn-sim/examples/checks/*.toml; do
+            echo "=== ndn-lab check $spec ==="
+            cargo run -p ndn-lab -- check "$spec"
+          done
+      - name: Data-layer conformance (clean + faulty)
+        working-directory: ndn-sim
+        run: |
+          cargo run --release -p ndn-data-conformance
+          cargo run --release -p ndn-data-conformance -- --faulty
       - name: Doc build
         working-directory: ndn-sim
         env: { RUSTDOCFLAGS: "-D warnings" }
-        run: cargo doc --no-deps --workspace --all-features
+        run: cargo doc --no-deps --workspace
 
   # Opt-in Tier-1 interop conformance: the wire suite against a REAL foreign
   # forwarder (ndnd, Go). Never runs on push/PR — manual dispatch or the weekly
-  # cron only — so normal CI stays hermetic and fast. Skips cleanly (the tests
-  # self-SKIP) if the ndnd build ever fails to produce a binary.
+  # cron only — so normal CI stays hermetic and fast.
   interop:
     name: interop (vs real ndnd)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
@@ -95,21 +88,15 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: ndn-sim }
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "eee45ad581f7311f2ba637a7c78fa1a361b1da2b", path: ndn-rs } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "daa4c1d29b549a91e36c365627569798a8de1c85", path: ndn-rs } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "527f0da310deb2958538abdcdd068def0a1b7cf2", path: ndn-ext } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "f4bab11ef7799022c4712cea6bf57629566b315b", path: ndn-ext } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "985cd9d70ce0664c6b622da29545c6aa2cd0448c", path: ndn-radio-drivers } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "75944cb6d276bb2a47ae0062afa499fa8f1fc781", path: ndn-radio-drivers } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "e4961e83d42b36dfa9723d4ab76f86dc99b35830", path: ndn-radio } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "1525e3c219f0c3f37cba1b2c504606e20cd448c7", path: ndn-radio } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "cc59f81d33935f7b58b506a231e87fb5efe14ece", path: ndn-repo } # pinned sibling; bump deliberately
-      - uses: actions/checkout@v4
-        with:
-          repository: "${{ github.repository_owner }}/flotilla"
-          ref: "ccf5591375524871919f974547047afa45e3a6dd" # pinned sibling; bump deliberately
-          path: flotilla
-          token: ${{ secrets.FLOTILLA_TOKEN }}
+        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "5db2f82e8cf6cec099f4452fe5b28ed62b2a8885", path: ndn-repo } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: named-data/ndnd, path: ndnd }
       - uses: dtolnay/rust-toolchain@stable
@@ -120,6 +107,4 @@ jobs:
         run: go build -o /tmp/ndnd ./cmd/ndnd
       - name: Interop suite
         working-directory: ndn-sim
-        # The interop tests live in the consolidated `suite` test binary
-        # (autotests=false); filter to the interop_ndnd module's ignored tests.
         run: NDND_BIN=/tmp/ndnd cargo test -p ndn-sim --test suite -- interop_ndnd --ignored --nocapture

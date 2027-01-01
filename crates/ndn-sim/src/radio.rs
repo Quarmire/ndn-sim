@@ -90,8 +90,10 @@ pub struct RadioBus {
     /// Per-instant world-snapshot cache `(now_ns, world_generation, view)` — rebuild the
     /// spatial index once per instant, not per transmit.
     view_cache: Mutex<Option<(u64, u64, Arc<crate::world::WorldView>)>>,
-    /// Optional causal capture (axis 4): every delivery decision, with its reason, for `explain`.
-    radio_log: Mutex<Option<Arc<crate::analysis::RadioLog>>>,
+    /// Name of this radio medium (for multi-radio fabrics and trace logs).
+    medium_name: Mutex<String>,
+    /// Optional unified trace log: records radio TX and every per-receiver delivery outcome.
+    trace_log: Mutex<Option<Arc<crate::trace::TraceLog>>>,
     /// The MAC discipline the airtime accounting assumes: `Monitor` (named-data radio) charges one
     /// broadcast per frame; `Managed` charges a unicast per in-range receiver (normal Wi-Fi loses
     /// NDN's multicast efficiency). Default `Monitor`.
@@ -171,8 +173,7 @@ impl RadioBus {
     }
 
     /// [`with_interference`](Self::with_interference) but on a specific [`Runtime`] — delivery
-    /// timing rides it. Pass [`ImmediateRuntime`](crate::ImmediateRuntime) for a synchronous batch
-    /// Monte-Carlo (no kernel, no real timers); pass a kernel's runtime for an event-driven run.
+    /// timing rides it. Pass a kernel's runtime for a deterministic event-driven run.
     pub fn with_interference_on(
         world: Arc<World>,
         propagation: Arc<dyn PropagationModel>,
@@ -225,7 +226,8 @@ impl RadioBus {
             receivers: Mutex::new(HashMap::new()),
             in_air: Mutex::new(Vec::new()),
             view_cache: Mutex::new(None),
-            radio_log: Mutex::new(None),
+            medium_name: Mutex::new(String::from("default")),
+            trace_log: Mutex::new(None),
             mac_mode: Mutex::new(crate::wifi::WifiMode::Monitor),
             airtime_ns: std::sync::atomic::AtomicU64::new(0),
             retry_limit: std::sync::atomic::AtomicU32::new(6),
@@ -405,10 +407,15 @@ impl RadioBus {
         std::time::Duration::from_nanos(self.airtime_ns.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Attach a [`RadioLog`](crate::analysis::RadioLog): from now on, every delivery decision is
-    /// recorded with its cause — the evidence [`explain_link`](crate::analysis::explain_link) reads.
-    pub fn set_radio_log(&self, log: Arc<crate::analysis::RadioLog>) {
-        *self.radio_log.lock().unwrap() = Some(log);
+    /// Set this medium's label (used in unified trace logs).
+    pub fn set_medium_name(&self, name: impl Into<String>) {
+        *self.medium_name.lock().unwrap() = name.into();
+    }
+
+    /// Attach the unified [`TraceLog`](crate::trace::TraceLog) so every transmission and
+    /// per-receiver delivery outcome is recorded.
+    pub fn set_trace_log(&self, log: Arc<crate::trace::TraceLog>) {
+        *self.trace_log.lock().unwrap() = Some(log);
     }
 
     pub fn link_model(&self) -> &LinkModel {
@@ -507,6 +514,18 @@ impl RadioBus {
         let Some(tx_pos) = view.position(node) else {
             return Vec::new();
         };
+        if let Some(log) = self.trace_log.lock().unwrap().as_ref() {
+            let medium = self.medium_name.lock().unwrap().clone();
+            log.record(
+                now_ns,
+                node,
+                crate::trace::TraceKind::RadioTx {
+                    medium,
+                    bytes: frame.len(),
+                    mcs: mcs_index,
+                },
+            );
+        }
         // This frame's per-sender sequence number — advanced once per transmit, in `node`'s own send
         // order — so same-instant frames from this node draw independent erasures (see `erasure_roll`).
         let frame_seq = {
@@ -626,22 +645,41 @@ impl RadioBus {
                 environment: env.as_ref(),
                 frame_len: frame.len(),
             };
-            let dist = tx_pos.distance(rx_pos);
-            let log_delivery =
-                |delivered: bool, reason: crate::medium::DeliveryReason, rssi: f64| {
-                    if let Some(log) = self.radio_log.lock().unwrap().as_ref() {
-                        log.record(crate::analysis::RadioDelivery {
-                            t_ns: now_ns,
+            let medium_name = self.medium_name.lock().unwrap().clone();
+            let log_delivery = |_delivered: bool,
+                                reason: crate::medium::DeliveryReason,
+                                rssi: f64| {
+                if let Some(log) = self.trace_log.lock().unwrap().as_ref() {
+                    let outcome = match reason {
+                        crate::medium::DeliveryReason::Delivered => {
+                            crate::trace::RadioOutcome::Delivered
+                        }
+                        crate::medium::DeliveryReason::OutOfRange
+                        | crate::medium::DeliveryReason::Obstructed
+                        | crate::medium::DeliveryReason::Weak => {
+                            crate::trace::RadioOutcome::OutOfRange
+                        }
+                        crate::medium::DeliveryReason::Collision => {
+                            crate::trace::RadioOutcome::Collided
+                        }
+                        crate::medium::DeliveryReason::Erased => crate::trace::RadioOutcome::Erased,
+                        crate::medium::DeliveryReason::HalfDuplex => {
+                            crate::trace::RadioOutcome::HalfDuplex
+                        }
+                    };
+                    log.record(
+                        now_ns,
+                        rx_node,
+                        crate::trace::TraceKind::RadioDelivery {
+                            medium: medium_name.clone(),
                             from: node,
                             to: rx_node,
-                            delivered,
-                            reason,
-                            rssi_dbm: rssi,
-                            distance_m: dist,
-                            frame_len: frame.len(),
-                        });
-                    }
-                };
+                            rssi_dbm: rssi.is_finite().then_some(rssi),
+                            outcome,
+                        },
+                    );
+                }
+            };
             let d = self.propagation.deliver(&ctx);
             if !d.delivered {
                 log_delivery(false, d.reason, d.rssi_dbm);
@@ -762,26 +800,28 @@ impl RadioBus {
                 let rt = Arc::clone(&self.runtime);
                 let collided = Arc::clone(&my_collided);
                 let rx_id = rx_node;
-                let log = self.radio_log.lock().unwrap().clone();
-                let (from_id, dist_m, flen, rssi) = (node, dist, frame.len(), d.rssi_dbm);
+                let log = self.trace_log.lock().unwrap().clone();
+                let med = medium_name.clone();
+                let (from_id, rssi) = (node, d.rssi_dbm);
                 self.runtime.spawn(Box::pin(async move {
                     rt.sleep(recv_delay).await;
                     let collided = collided.lock().unwrap().contains(&rx_id);
                     if let Some(log) = &log {
-                        log.record(crate::analysis::RadioDelivery {
-                            t_ns: receipt_ns,
-                            from: from_id,
-                            to: rx_id,
-                            delivered: !collided,
-                            reason: if collided {
-                                crate::medium::DeliveryReason::Collision
-                            } else {
-                                crate::medium::DeliveryReason::Delivered
+                        log.record(
+                            receipt_ns,
+                            rx_id,
+                            crate::trace::TraceKind::RadioDelivery {
+                                medium: med,
+                                from: from_id,
+                                to: rx_id,
+                                rssi_dbm: rssi.is_finite().then_some(rssi),
+                                outcome: if collided {
+                                    crate::trace::RadioOutcome::Collided
+                                } else {
+                                    crate::trace::RadioOutcome::Delivered
+                                },
                             },
-                            rssi_dbm: rssi,
-                            distance_m: dist_m,
-                            frame_len: flen,
-                        });
+                        );
                     }
                     if !collided {
                         let _ = sender.send(rf);

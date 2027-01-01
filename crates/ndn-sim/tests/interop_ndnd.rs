@@ -32,7 +32,7 @@ use std::time::Duration;
 use ndn_app::{AppError, EngineAppExt};
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, name};
-use ndn_sim::{NodeId, RealTimeKernel, RunningSimulation, SimKernel, Simulation};
+use ndn_sim::{NodeId, RunningSimulation, SimKernel, Simulation, WallClockKernel};
 use tokio_util::sync::CancellationToken;
 
 /// Kills spawned children on drop so a failed assertion never leaks `ndnd` processes.
@@ -229,7 +229,7 @@ async fn bridged_fabric(
     route: &str,
     mtu: Option<u64>,
 ) -> (RunningSimulation, NodeId, ndn_transport::FaceId) {
-    let mut sim = Simulation::new().kernel(RealTimeKernel::new() as Arc<dyn SimKernel>);
+    let mut sim = Simulation::new().kernel(Arc::new(WallClockKernel::new()) as Arc<dyn SimKernel>);
     let node = sim.add_node(ndn_engine::builder::EngineConfig::default());
     let fabric = sim.start().await.unwrap();
     let face = fabric

@@ -38,6 +38,7 @@ async fn scenario(kernel: std::sync::Arc<dyn SimKernel>, delay: Duration) -> Out
             jitter: Duration::ZERO,
             loss_rate: 0.0,
             bandwidth_bps: 0,
+            ..Default::default()
         },
     );
     sim.add_route(a, "/app", b);
@@ -72,10 +73,10 @@ async fn scenario(kernel: std::sync::Arc<dyn SimKernel>, delay: Duration) -> Out
     let virtual_elapsed_ns = clock.unix_nanos().saturating_sub(t0);
 
     let mut events: Vec<(usize, Option<u32>, String, u64)> = fabric
-        .tracer()
-        .events()
+        .trace()
+        .snapshot()
         .iter()
-        .map(|e| (e.node, e.face, e.kind.to_string(), e.timestamp_us))
+        .map(|e| (e.node.0, None, e.kind.tag().to_string(), e.time_ns / 1_000))
         .collect();
     events.sort();
 

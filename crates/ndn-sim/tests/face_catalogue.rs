@@ -45,6 +45,7 @@ async fn reliable_stream_never_drops_and_stays_in_order() {
         jitter: Duration::from_millis(5),
         loss_rate: 1.0, // would drop everything on a datagram face
         bandwidth_bps: 0,
+        ..Default::default()
     });
     let (a, b) = SimLink::pair_profiled(FaceId(1), FaceId(2), &profile, 64);
 

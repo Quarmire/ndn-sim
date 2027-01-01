@@ -1,23 +1,16 @@
-# Geometry-aware radio (axis 3, 3c): line-of-sight obstruction under co-simulated motion.
+# Geometry-aware radio: line-of-sight obstruction under linear motion.
 #
-#   producer(0) ──/svc──  [ BUILDING x∈20..25 ]  ── drone(1) flies from (10,0) out to (60,0)
+#   producer(0) ──/svc──  [ BUILDING x∈20..25 ]  ── drone(1) flies from (10,0) out to (66,0)
 #
 # The drone starts with clear line of sight to the producer and completes fetches; once it flies
-# BEHIND the building (x > 25), the direct path is obstructed and delivery stops. Distance never
-# limits (radio range is 200 m) — only geometry does. The recorded flight replays deterministically,
-# so this is a reproducible check that the LoS backend + co-sim mobility + NDN forwarding compose.
+# BEHIND the building (x > 25), the direct path is obstructed and delivery stops.
 #
-# (The rigorous drop-and-recover-under-motion proof is tests/geometry.rs; this is the CLI-visible,
-# declarative form.)
-#
-# Run it:   ndn-lab check examples/checks/urban-canyon.toml   (from any directory — the trace path
-#           below resolves relative to this file)
+# Run it:   ndn-lab check examples/checks/urban-canyon.toml
 
 duration_ms = 7000
-kernels = ["des"]
+kernels = ["des", "virtual"]
 
 [scenario]
-mobility_trace = "urban-canyon.trace.json"
 
 [scenario.kernel]
 kind = "des"
@@ -44,6 +37,7 @@ content = "urban"
 [[scenario.nodes]]
 label = "drone"
 position = [10.0, 0.0, 0.0]
+velocity = [8.0, 0.0, 0.0]
 radio = true
 [[scenario.nodes.apps]]
 app = "consumer"

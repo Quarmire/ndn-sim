@@ -46,6 +46,7 @@ fn reliable_stream_is_in_order_and_deterministic_on_des() {
                     jitter: Duration::from_millis(5),
                     loss_rate: 1.0, // ignored by a reliable stream
                     bandwidth_bps: 0,
+                    ..Default::default()
                 }),
                 64,
                 rt,

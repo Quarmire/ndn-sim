@@ -122,13 +122,34 @@ impl MobilityModel for WaypointMobility {
 /// and [`position`](MobilityModel::position) walks the legs (each traversed at `speed_mps`) up to `t`
 /// and interpolates. No pause time (constant motion); raise `speed_mps` for vehicular, lower for
 /// pedestrian. Same `seed` ⇒ identical track; vary it per node for an independent ensemble.
+#[derive(Clone, Copy)]
+struct WaypointCursor {
+    state: u64,
+    cur: Position,
+    nxt: Position,
+    leg_start: f64,
+    leg_end: f64,
+}
+
+/// **Random-waypoint mobility** — deterministic SplitMix64 waypoint stream with an internal
+/// cursor cache so monotonic queries are O(1) while past/out-of-order queries remain pure.
 pub struct RandomWaypointMobility {
     pub radius: f64,
     pub speed_mps: f64,
     pub seed: u64,
+    cursor: parking_lot::Mutex<Option<WaypointCursor>>,
 }
 
 impl RandomWaypointMobility {
+    pub fn new(radius: f64, speed_mps: f64, seed: u64) -> Self {
+        Self {
+            radius,
+            speed_mps,
+            seed,
+            cursor: parking_lot::Mutex::new(None),
+        }
+    }
+
     /// The next waypoint in the deterministic stream (uniform in the disc), advancing `state`.
     fn next_point(state: &mut u64, radius: f64) -> Position {
         let mut draw = || {
@@ -142,31 +163,57 @@ impl RandomWaypointMobility {
         let th = draw() * std::f64::consts::TAU;
         Position::xy(r * th.cos(), r * th.sin())
     }
+
+    fn init_cursor(&self) -> WaypointCursor {
+        let mut state = self.seed;
+        let cur = Self::next_point(&mut state, self.radius);
+        let nxt = Self::next_point(&mut state, self.radius);
+        let leg = if self.speed_mps > 0.0 {
+            cur.distance(nxt) / self.speed_mps
+        } else {
+            f64::INFINITY
+        };
+        WaypointCursor {
+            state,
+            cur,
+            nxt,
+            leg_start: 0.0,
+            leg_end: leg,
+        }
+    }
 }
 
 impl MobilityModel for RandomWaypointMobility {
     fn position(&self, t: f64) -> Position {
-        let mut state = self.seed;
-        let mut cur = Self::next_point(&mut state, self.radius);
         if t <= 0.0 || self.speed_mps <= 0.0 {
-            return cur;
+            let mut state = self.seed;
+            return Self::next_point(&mut state, self.radius);
         }
-        let mut elapsed = 0.0;
-        for _ in 0..1_000_000 {
-            let nxt = Self::next_point(&mut state, self.radius);
-            let leg = cur.distance(nxt) / self.speed_mps;
-            if elapsed + leg >= t {
-                let frac = if leg > 0.0 { (t - elapsed) / leg } else { 0.0 };
-                return Position {
-                    x: cur.x + (nxt.x - cur.x) * frac,
-                    y: cur.y + (nxt.y - cur.y) * frac,
-                    z: 0.0,
-                };
-            }
-            elapsed += leg;
-            cur = nxt;
+        let mut guard = self.cursor.lock();
+        let mut c = match *guard {
+            Some(cached) if t >= cached.leg_start => cached,
+            _ => self.init_cursor(),
+        };
+        while t > c.leg_end {
+            let nxt = Self::next_point(&mut c.state, self.radius);
+            let leg = c.nxt.distance(nxt) / self.speed_mps;
+            c.cur = c.nxt;
+            c.nxt = nxt;
+            c.leg_start = c.leg_end;
+            c.leg_end += leg;
         }
-        cur
+        *guard = Some(c);
+        let leg = c.leg_end - c.leg_start;
+        let frac = if leg > 0.0 {
+            ((t - c.leg_start) / leg).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Position {
+            x: c.cur.x + (c.nxt.x - c.cur.x) * frac,
+            y: c.cur.y + (c.nxt.y - c.cur.y) * frac,
+            z: 0.0,
+        }
     }
 }
 
@@ -404,11 +451,7 @@ mod tests {
 
     #[test]
     fn random_waypoint_is_deterministic_bounded_and_moves() {
-        let m = RandomWaypointMobility {
-            radius: 100.0,
-            speed_mps: 10.0,
-            seed: 42,
-        };
+        let m = RandomWaypointMobility::new(100.0, 10.0, 42);
         // Deterministic: same seed/time ⇒ same position.
         assert_eq!(m.position(3.0), m.position(3.0));
         // Moves over time (not static).
@@ -423,18 +466,10 @@ mod tests {
             );
         }
         // A different node (seed) follows a different track.
-        let other = RandomWaypointMobility {
-            radius: 100.0,
-            speed_mps: 10.0,
-            seed: 43,
-        };
+        let other = RandomWaypointMobility::new(100.0, 10.0, 43);
         assert_ne!(m.position(2.0), other.position(2.0));
         // Faster node travels farther by the same time (vehicular vs pedestrian).
-        let fast = RandomWaypointMobility {
-            radius: 100.0,
-            speed_mps: 30.0,
-            seed: 42,
-        };
+        let fast = RandomWaypointMobility::new(100.0, 30.0, 42);
         assert_ne!(m.position(1.0), fast.position(1.0));
     }
 

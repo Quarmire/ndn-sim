@@ -53,7 +53,7 @@ use crate::invite::{
     LinkCall,
 };
 use crate::new_invite::{self, Stand, heap_kind, next_name};
-use crate::provider::{Certs, DeviceSpec, Grants, Image, Provider, Tally};
+use crate::provider::{Certs, DeviceSpec, Grants, Image, NodeRole, Tally};
 use crate::spaces::{
     AlertKind, EntryRead, RefusalKind, SpaceAlert, SpaceChange, SpaceChanges, SpaceEntry,
     SpaceEntryKey, SpaceEpoch, SpaceEvent, SpaceItem, SpaceMembers, SpaceShare, Spaces,
@@ -67,7 +67,7 @@ const RESERVE_BLOCK: u64 = 8;
 /// How long a removal looks for entries of the removed person's devices heard of and not held.
 const FIRST_LOOK: Duration = Duration::from_millis(50);
 
-/// How long [`Provider::stop`] waits for the verbs in flight to let go of the node.
+/// How long [`NewReference::stop`] waits for the verbs in flight to let go of the node.
 const STOP_WAIT: Duration = Duration::from_secs(60);
 
 /// Randomness that replays: SHA-256 over the device's name and a counter, block after block, so
@@ -133,23 +133,23 @@ struct Own {
     /// The signatures the earlier runs of each node made.
     retired: HashMap<NodeId, u64>,
     /// What each device's host was told of grants and asked of its link layer, in order, across
-    /// restarts of its node, by forwarder ([`Provider::link_grants`], [`Provider::link_calls`]).
+    /// restarts of its node, by forwarder ([`NewReference::link_grants`], [`NewReference::link_calls`]).
     hosts: HashMap<NodeId, Arc<IntroduceCore>>,
     /// Where each device's host listens and the key its link proves there, by address: a dial
     /// answers for a device that listens at the address it dials, and for no other.
     listening: Listening,
-    /// Each device's objects (`ndn-object`), started at the first ask ([`Provider::objects`]).
+    /// Each device's objects (`ndn-object`), started at the first ask ([`NewReference::objects`]).
     objects: BTreeMap<NodeId, Arc<crate::new_objects::NewObjects>>,
     /// Each device's writer authority (`ndn-policy`), started at the first ask
-    /// ([`Provider::policy`]).
+    /// ([`NewReference::policy`]).
     policies: BTreeMap<NodeId, Arc<crate::new_policy::NewPolicy>>,
-    /// Each device's access (`ndn-access`), started at the first ask ([`Provider::access`]).
+    /// Each device's access (`ndn-access`), started at the first ask ([`NewReference::access`]).
     accesses: BTreeMap<NodeId, Arc<crate::new_access::NewAccess>>,
-    /// Each device's notices (`ndn-notice`), started at the first ask ([`Provider::notices`]).
+    /// Each device's notices (`ndn-notice`), started at the first ask ([`NewReference::notices`]).
     notices: BTreeMap<NodeId, Arc<crate::new_notices::NewNotices>>,
-    /// Each device's live data (`ndn-channel`), started at the first ask ([`Provider::live`]).
+    /// Each device's live data (`ndn-channel`), started at the first ask ([`NewReference::live`]).
     lives: BTreeMap<NodeId, Arc<crate::new_live::NewLive>>,
-    /// Each device's codes and joins (`ndn-join`), started at the first ask ([`Provider::joins`]).
+    /// Each device's codes and joins (`ndn-join`), started at the first ask ([`NewReference::joins`]).
     joins: BTreeMap<NodeId, Arc<crate::new_join::NewJoins>>,
 }
 
@@ -266,9 +266,17 @@ impl Adopter for Adopt {
 }
 
 impl NewReference {
-    /// The provider, for the runner's list.
-    pub fn provider() -> Arc<dyn Provider> {
+    /// Construct the conformance harness.
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// The forwarder profile for a node (its engine config and data-path security).
+    pub fn node_profile(&self, role: NodeRole<'_>) -> ndn_sim::NodeProfile {
+        match role {
+            NodeRole::Hub => ndn_sim::NodeProfile::new("hub"),
+            NodeRole::Device(d) => ndn_sim::NodeProfile::new(d.name().to_string()),
+        }
     }
 
     /// Start a node of `device` on `node`'s forwarder over `store`, its introductions' grants
@@ -1236,9 +1244,8 @@ impl SpaceChanges for NewChanges {
 
 // -- The provider --------------------------------------------------------------------------
 
-#[async_trait::async_trait]
-impl Provider for NewReference {
-    fn name(&self) -> &str {
+impl NewReference {
+    pub fn name(&self) -> &str {
         "ndn-heap"
     }
 
@@ -1247,7 +1254,7 @@ impl Provider for NewReference {
     /// Introductions are `ndn-invite`'s, started with every node. Members are persons by exact
     /// namespace, which is all the cases that need [`Feature::WritersAcrossPrefixes`] ask: a
     /// writer under another person's namespace, listed by its own.
-    fn supports(&self, feature: Feature) -> bool {
+    pub fn supports(&self, feature: Feature) -> bool {
         matches!(
             feature,
             Feature::Merge
@@ -1284,7 +1291,7 @@ impl Provider for NewReference {
         )
     }
 
-    async fn prepare(
+    pub async fn prepare(
         &self,
         fabric: &Fabric,
         hub: NodeId,
@@ -1295,7 +1302,7 @@ impl Provider for NewReference {
         Ok(())
     }
 
-    async fn attach(
+    pub async fn attach(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1312,7 +1319,7 @@ impl Provider for NewReference {
         .await
     }
 
-    async fn readmit_entry(
+    pub async fn readmit_entry(
         &self,
         fabric: &Fabric,
         by: &DeviceSpec,
@@ -1338,7 +1345,7 @@ impl Provider for NewReference {
         self.common.readmit_full(fabric, by, &key, &full).await
     }
 
-    async fn readmit_name(
+    pub async fn readmit_name(
         &self,
         fabric: &Fabric,
         by: &DeviceSpec,
@@ -1360,7 +1367,7 @@ impl Provider for NewReference {
             .await
     }
 
-    async fn suspect(
+    pub async fn suspect(
         &self,
         _fabric: &Fabric,
         by: &DeviceSpec,
@@ -1379,7 +1386,7 @@ impl Provider for NewReference {
             })
     }
 
-    async fn revoke(
+    pub async fn revoke(
         &self,
         fabric: &Fabric,
         by: &DeviceSpec,
@@ -1389,7 +1396,7 @@ impl Provider for NewReference {
         self.common.revoke(fabric, self, by, device, lost.0).await
     }
 
-    async fn revoke_listing(
+    pub async fn revoke_listing(
         &self,
         fabric: &Fabric,
         by: &DeviceSpec,
@@ -1399,11 +1406,11 @@ impl Provider for NewReference {
         self.common.revoke_listing(fabric, by, device, exact).await
     }
 
-    async fn spread(&self, fabric: &Fabric, node: NodeId) -> anyhow::Result<()> {
+    pub async fn spread(&self, fabric: &Fabric, node: NodeId) -> anyhow::Result<()> {
         self.common.spread(fabric, node).await
     }
 
-    async fn steal(
+    pub async fn steal(
         &self,
         fabric: &Fabric,
         victim: &DeviceSpec,
@@ -1435,11 +1442,11 @@ impl Provider for NewReference {
         .await
     }
 
-    async fn renew(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<()> {
+    pub async fn renew(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<()> {
         self.common.renew(fabric, device).await
     }
 
-    async fn expire(
+    pub async fn expire(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1448,11 +1455,11 @@ impl Provider for NewReference {
         self.common.expire(fabric, device, which).await
     }
 
-    async fn end_keys(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<Vec<Name>> {
+    pub async fn end_keys(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<Vec<Name>> {
         self.common.end_keys(fabric, self, by).await
     }
 
-    async fn stop(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<()> {
+    pub async fn stop(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<()> {
         let (run, node) = self.retire(device)?;
         let mut node =
             node.with_context(|| format!("{}'s data layer is stopped", device.name()))?;
@@ -1477,7 +1484,7 @@ impl Provider for NewReference {
         Ok(())
     }
 
-    async fn restart(
+    pub async fn restart(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1499,15 +1506,15 @@ impl Provider for NewReference {
         .await
     }
 
-    async fn recovery_kit(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<()> {
+    pub async fn recovery_kit(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<()> {
         self.common.recovery_kit(fabric, by).await
     }
 
-    async fn recover(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<()> {
+    pub async fn recover(&self, fabric: &Fabric, by: &DeviceSpec) -> anyhow::Result<()> {
         self.common.recover(fabric, by).await
     }
 
-    fn tally(&self) -> Tally {
+    pub fn tally(&self) -> Tally {
         let own = self.own.lock().expect("the provider's lock");
         let nodes: Vec<Arc<Node>> = own.runs.values().filter_map(|r| r.node()).collect();
         Tally {
@@ -1517,7 +1524,7 @@ impl Provider for NewReference {
         }
     }
 
-    fn signed_by(&self, device: &DeviceSpec) -> u64 {
+    pub fn signed_by(&self, device: &DeviceSpec) -> u64 {
         let own = self.own.lock().expect("the provider's lock");
         own.retired.get(&device.node).copied().unwrap_or(0)
             + own
@@ -1528,12 +1535,12 @@ impl Provider for NewReference {
     }
 
     /// The layer counts no grants it asked for or answered: they are signatures, counted in
-    /// [`Provider::signed_by`], and the public surface does not tell them apart. Always zero.
-    fn grants(&self, _device: &DeviceSpec) -> Grants {
+    /// [`NewReference::signed_by`], and the public surface does not tell them apart. Always zero.
+    pub fn grants(&self, _device: &DeviceSpec) -> Grants {
         Grants::default()
     }
 
-    fn stored(&self, device: &DeviceSpec, prefix: &Name) -> u64 {
+    pub fn stored(&self, device: &DeviceSpec, prefix: &Name) -> u64 {
         let Ok(run) = self.run(device) else { return 0 };
         let version = parse_entry(prefix).is_some_and(|p| p.after == 0);
         packets(&run.store)
@@ -1549,7 +1556,7 @@ impl Provider for NewReference {
             .sum()
     }
 
-    fn pieces_stored(&self, device: &DeviceSpec, version: &Name) -> u64 {
+    pub fn pieces_stored(&self, device: &DeviceSpec, version: &Name) -> u64 {
         let Ok(run) = self.run(device) else { return 0 };
         packets(&run.store)
             .iter()
@@ -1557,7 +1564,7 @@ impl Provider for NewReference {
             .count() as u64
     }
 
-    async fn replay_altered(
+    pub async fn replay_altered(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1568,11 +1575,16 @@ impl Provider for NewReference {
             .await
     }
 
-    async fn adopt(&self, fabric: &Fabric, device: &DeviceSpec, link: &str) -> anyhow::Result<()> {
+    pub async fn adopt(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+        link: &str,
+    ) -> anyhow::Result<()> {
         self.common.adopt_link(fabric, device, link).await
     }
 
-    async fn forwarder_verdict(
+    pub async fn forwarder_verdict(
         &self,
         fabric: &Fabric,
         at: &DeviceSpec,
@@ -1587,7 +1599,7 @@ impl Provider for NewReference {
         self.common.verdict(fabric, at, name, wire).await
     }
 
-    async fn link_calls(
+    pub async fn link_calls(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1602,7 +1614,7 @@ impl Provider for NewReference {
             .unwrap_or_default())
     }
 
-    async fn offer(
+    pub async fn offer(
         &self,
         _fabric: &Fabric,
         by: &DeviceSpec,
@@ -1617,7 +1629,7 @@ impl Provider for NewReference {
         new_invite::code(code, &self.run(by)?.device)
     }
 
-    async fn close_offer(
+    pub async fn close_offer(
         &self,
         _fabric: &Fabric,
         by: &DeviceSpec,
@@ -1629,7 +1641,11 @@ impl Provider for NewReference {
             .map_err(new_invite::error)
     }
 
-    async fn link_grants(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<GrantLog> {
+    pub async fn link_grants(
+        &self,
+        _fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<GrantLog> {
         let told = self
             .own
             .lock()
@@ -1650,7 +1666,7 @@ impl Provider for NewReference {
         })
     }
 
-    async fn joined_folders(
+    pub async fn joined_folders(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1669,7 +1685,7 @@ impl Provider for NewReference {
         })
     }
 
-    async fn take_departure(
+    pub async fn take_departure(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1684,7 +1700,11 @@ impl Provider for NewReference {
             .map_err(new_invite::error)
     }
 
-    async fn link_key(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<[u8; 32]> {
+    pub async fn link_key(
+        &self,
+        _fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<[u8; 32]> {
         Ok(public_key_digest(
             &self.common.public_key_of(&device.name())?,
         ))
@@ -1693,7 +1713,7 @@ impl Provider for NewReference {
     /// The join runs with the inviter's introduction prefixes carried in transit by the
     /// device's forwarder ([`new_invite::carried_by_name`]), as the world's hub carries every
     /// name to it; the dials of a link layer carry them as well, each as long as its link.
-    async fn join(
+    pub async fn join(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1714,7 +1734,7 @@ impl Provider for NewReference {
         joined.map(new_invite::joined).map_err(new_invite::error)
     }
 
-    async fn end_grant_in(
+    pub async fn end_grant_in(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1727,7 +1747,7 @@ impl Provider for NewReference {
             .map_err(new_invite::error)
     }
 
-    async fn end_grant(
+    pub async fn end_grant(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1739,17 +1759,17 @@ impl Provider for NewReference {
             .map_err(new_invite::error)
     }
 
-    fn short_read(&self, line: &str) -> Result<InviteShort, InviteShortError> {
+    pub fn short_read(&self, line: &str) -> Result<InviteShort, InviteShortError> {
         new_invite::short_read(line)
     }
 
-    fn short_write(&self, short: &InviteShort) -> Result<String, InviteShortError> {
+    pub fn short_write(&self, short: &InviteShort) -> Result<String, InviteShortError> {
         new_invite::short_write(short)
     }
 
     /// `device`'s node attached to its forwarder's side table: its channel frames leave through
     /// it and the frames routed to it come back (`NodeHandle::attach_forwarder`).
-    async fn channels(
+    pub async fn channels(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -1757,7 +1777,7 @@ impl Provider for NewReference {
         crate::new_channels::NewChannels::attach(self.node_of(device)?)
     }
 
-    async fn objects(
+    pub async fn objects(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1779,7 +1799,7 @@ impl Provider for NewReference {
         Ok(Arc::clone(objects) as Arc<dyn crate::objects::Objects>)
     }
 
-    async fn policy(
+    pub async fn policy(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1787,7 +1807,7 @@ impl Provider for NewReference {
         Ok(self.started_policy(fabric, device).await? as Arc<dyn crate::policy::Policy>)
     }
 
-    async fn access(
+    pub async fn access(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1816,7 +1836,7 @@ impl Provider for NewReference {
         Ok(Arc::clone(access) as Arc<dyn crate::access::Access>)
     }
 
-    async fn notices(
+    pub async fn notices(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1845,7 +1865,7 @@ impl Provider for NewReference {
         Ok(Arc::clone(notices) as Arc<dyn crate::notices::Notices>)
     }
 
-    async fn live(
+    pub async fn live(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1876,7 +1896,7 @@ impl Provider for NewReference {
         Ok(Arc::clone(live) as Arc<dyn crate::live::Live>)
     }
 
-    async fn joins(
+    pub async fn joins(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1921,12 +1941,16 @@ impl Provider for NewReference {
         Ok(Arc::clone(joins) as Arc<dyn crate::join::Joining>)
     }
 
-    async fn policy_image(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
+    pub async fn policy_image(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Image> {
         let policy = self.started_policy(fabric, device).await?;
         Ok(Image::new(policy.disks().image()))
     }
 
-    async fn restart_policy(
+    pub async fn restart_policy(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -1954,23 +1978,23 @@ impl Provider for NewReference {
         self.start_policy(fabric, device, disks).await.map(|_| ())
     }
 
-    async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<Name> {
+    pub async fn rotate_enc(&self, by: &DeviceSpec) -> anyhow::Result<Name> {
         Ok(self.common.rotate_enc(by).await?.key)
     }
 
-    fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {
+    pub fn attach_records(&self) -> anyhow::Result<Arc<dyn crate::attach::AttachRecords>> {
         Ok(Arc::new(crate::new_attach::NewAttachRecords))
     }
 
-    fn pair_records(&self) -> anyhow::Result<Arc<dyn crate::pair::PairRecords>> {
+    pub fn pair_records(&self) -> anyhow::Result<Arc<dyn crate::pair::PairRecords>> {
         Ok(Arc::new(crate::new_pair::NewPairRecords))
     }
 
-    fn signer(&self, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Signer>> {
+    pub fn signer(&self, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Signer>> {
         self.common.signer_of(device)
     }
 
-    fn stored_names(&self, device: &DeviceSpec) -> anyhow::Result<Vec<Name>> {
+    pub fn stored_names(&self, device: &DeviceSpec) -> anyhow::Result<Vec<Name>> {
         Ok(packets(&self.run(device)?.store)
             .into_iter()
             .map(|(name, _)| name)
@@ -1983,7 +2007,7 @@ impl Provider for NewReference {
     /// is `seq`, and when it is above, the call fails. The entry is chained, sealed in a private
     /// space, applied by the device as its own, served and announced, as any write is; it is
     /// what another copy of the key signed at the same name when it is.
-    async fn sign_at(
+    pub async fn sign_at(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -2047,15 +2071,23 @@ impl Provider for NewReference {
         Ok(entry_of(space, &id))
     }
 
-    async fn crash(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Spaces>> {
+    pub async fn crash(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn Spaces>> {
         self.relaunch(fabric, device, CrashStore::durable).await
     }
 
-    async fn kill(&self, fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Arc<dyn Spaces>> {
+    pub async fn kill(
+        &self,
+        fabric: &Fabric,
+        device: &DeviceSpec,
+    ) -> anyhow::Result<Arc<dyn Spaces>> {
         self.relaunch(fabric, device, CrashStore::live).await
     }
 
-    async fn image(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
+    pub async fn image(&self, _fabric: &Fabric, device: &DeviceSpec) -> anyhow::Result<Image> {
         let run = self.run(device)?;
         // A backup taken now holds everything written so far: the flush comes first, unless the
         // disk is stalled (then the backup holds what it had made durable).
@@ -2067,7 +2099,7 @@ impl Provider for NewReference {
         Ok(Image::new(run.store.durable()))
     }
 
-    async fn restore(
+    pub async fn restore(
         &self,
         fabric: &Fabric,
         device: &DeviceSpec,
@@ -2079,7 +2111,7 @@ impl Provider for NewReference {
         self.relaunch(fabric, device, move |_| image).await
     }
 
-    async fn block_flush(
+    pub async fn block_flush(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -2104,7 +2136,7 @@ impl Provider for NewReference {
         Ok(())
     }
 
-    async fn fail_flush(
+    pub async fn fail_flush(
         &self,
         _fabric: &Fabric,
         device: &DeviceSpec,
@@ -2139,7 +2171,7 @@ mod tests {
             let mut plan = Plan::new();
             plan.device("alice", "laptop");
             plan.device("bob", "phone");
-            let w = World::build(k, &plan, NewReference::provider())
+            let w = World::build(k, &plan, NewReference::new())
                 .await
                 .expect("the world builds");
             let space = n("/alice/32=data/notes");
@@ -2303,7 +2335,7 @@ mod durability_tests {
         VirtualKernel::new().run(|k| async move {
             let mut plan = Plan::new();
             plan.device("alice", "laptop");
-            let w = World::build(k, &plan, NewReference::provider())
+            let w = World::build(k, &plan, NewReference::new())
                 .await
                 .expect("the world builds");
             let space = n("/alice/32=data/notes");

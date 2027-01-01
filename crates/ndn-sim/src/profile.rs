@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use ndn_engine::builder::EngineConfig;
-use ndn_security::SecurityProfile;
+use ndn_security::{SecurityManager, SecurityProfile, Validator};
 use ndn_transport::FaceFactory;
 
 use crate::clock_skew::ClockSkew;
@@ -40,6 +40,12 @@ pub struct NodeProfile {
     /// reads the kernel's clock directly and its skew cannot be changed later; `Some` (even
     /// [`ClockSkew::NONE`]) gives it its own clock, adjustable on the live fabric.
     pub clock_skew: Option<ClockSkew>,
+    /// Enable G1 congestion-feedback bridge (LP `CongestionMark` → `LinkSignals.congestion`).
+    pub congestion_feedback: bool,
+    /// Optional explicit validator attached to the engine.
+    pub validator: Option<Arc<Validator>>,
+    /// Optional explicit security manager attached to the engine.
+    pub security_manager: Option<Arc<SecurityManager>>,
 }
 
 impl NodeProfile {
@@ -52,6 +58,9 @@ impl NodeProfile {
             factories: Vec::new(),
             security: SecurityProfile::Default,
             clock_skew: None,
+            congestion_feedback: false,
+            validator: None,
+            security_manager: None,
         }
     }
 
@@ -77,6 +86,24 @@ impl NodeProfile {
     /// Give the node a wall clock that is off by `skew` (see [`crate::clock_skew`]). Chainable.
     pub fn with_clock_skew(mut self, skew: ClockSkew) -> Self {
         self.clock_skew = Some(skew);
+        self
+    }
+
+    /// Enable the engine's congestion-feedback bridge for LP `CongestionMark`.
+    pub fn with_congestion_feedback(mut self) -> Self {
+        self.congestion_feedback = true;
+        self
+    }
+
+    /// Attach a [`Validator`] directly to the node's engine.
+    pub fn with_validator(mut self, validator: Arc<Validator>) -> Self {
+        self.validator = Some(validator);
+        self
+    }
+
+    /// Attach a [`SecurityManager`] directly to the node's engine.
+    pub fn with_security_manager(mut self, mgr: Arc<SecurityManager>) -> Self {
+        self.security_manager = Some(mgr);
         self
     }
 }

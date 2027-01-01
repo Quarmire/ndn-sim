@@ -101,6 +101,7 @@ fn exchanges_between_skewed_nodes_still_complete() {
                 jitter: Duration::ZERO,
                 loss_rate: 0.0,
                 bandwidth_bps: 0,
+                ..Default::default()
             },
         );
         sim.add_route(consumer, "/app", producer);

@@ -74,6 +74,7 @@ pub(crate) struct FaceEnv {
     pub channel_buffer: usize,
     pub world_seed: u64,
     pub prefix: Option<(Arc<PrefixStats>, usize)>,
+    pub trace: Arc<crate::trace::TraceLog>,
 }
 
 /// The IP network between config-booted nodes: every host's UDP stack, by address.
@@ -144,7 +145,7 @@ impl UdpNet {
     pub(crate) fn build(
         hosts: Vec<HostSpec<'_>>,
         env: FaceEnv,
-        links: &mut HashMap<(NodeId, NodeId), FaceId>,
+        udp_faces: &mut HashMap<(NodeId, NodeId), Vec<FaceId>>,
         link_states: &mut HashMap<(NodeId, NodeId), Arc<LinkState>>,
     ) -> Result<Arc<Self>> {
         let mut node_at: HashMap<IpAddr, NodeId> = HashMap::new();
@@ -166,9 +167,10 @@ impl UdpNet {
                     info!(node = %h.node, %remote, "ndn-lab: [[face]] remote is not a sim node; no face");
                     continue;
                 };
-                if links.insert((h.node, peer), h.face_ids[i]).is_some() {
-                    bail!("{} and {peer} are linked twice", h.node);
-                }
+                udp_faces
+                    .entry((h.node, peer))
+                    .or_default()
+                    .push(h.face_ids[i]);
                 pairs.extend([(h.node, peer), (peer, h.node)]);
                 peer_faces.push((h.ip, h.face_ids[i], remote, binding));
             }
@@ -364,7 +366,8 @@ impl UdpHost {
             self.engine.runtime(),
             env.world_seed,
         )
-        .with_link_state(Arc::clone(state));
+        .with_link_state(Arc::clone(state))
+        .with_trace(Arc::clone(&env.trace), self.node, None);
         if let Some((stats, depth)) = &env.prefix {
             face = face.with_prefix_tap(PrefixTap::new(
                 Arc::clone(stats),

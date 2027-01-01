@@ -133,6 +133,8 @@ async fn scenario_declared_bridge_attaches_and_routes() {
     let local_port = 17431u16;
     let scenario = Scenario::from_toml(&format!(
         r#"
+        [kernel]
+        kind = "wall_clock"
         [[nodes]]
         label = "edge"
         [[bridges]]

@@ -108,7 +108,7 @@ fn lp_totals(fabric: &RunningSimulation, nodes: &[NodeId]) -> LpTotals {
 }
 
 fn cs_hits(fabric: &RunningSimulation) -> u64 {
-    fabric.snapshot_metrics().iter().map(|m| m.cs_hits).sum()
+    fabric.snapshot().nodes.iter().map(|m| m.cs_hits).sum()
 }
 
 fn run_fleet() -> FleetRun {

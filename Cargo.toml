@@ -2,14 +2,14 @@
 resolver = "2"
 members = [
     "crates/ndn-sim",
-    "crates/ndn-sim-studies",
+    "crates/ndn-lab",
     "crates/ndn-data-conformance",
 ]
-# Plain `cargo build`/`cargo test` at the root covers the core simulator only; the research
-# studies build with `-p ndn-sim-studies`, the data-layer conformance cases with
-# `-p ndn-data-conformance`, or all with `--workspace`.
+# Plain `cargo build`/`cargo test` at the root covers the core simulator and CLI; the data-layer
+# conformance cases build with `-p ndn-data-conformance`, or all with `--workspace`.
 default-members = [
     "crates/ndn-sim",
+    "crates/ndn-lab",
 ]
 
 [workspace.package]
@@ -39,20 +39,18 @@ ndn-engine    = { path = "../ndn-rs/crates/forwarding/ndn-engine" }
 # ndn-fwd's boot semantics (TOML → EngineConfig, [[route]] via the RIB, [[strategy]]) so a sim
 # node can boot from the same config file a fleet forwarder does.
 ndn-config    = { path = "../ndn-rs/crates/platform/ndn-config", features = ["boot"] }
-# OTLP span types + NDN-native publisher; default-features off drops the
-# process-global tracing-subscriber Layer (the sim feeds virtual-clock timestamps directly).
-ndn-observability = { path = "../ndn-rs/crates/platform/ndn-observability", default-features = false }
 ndn-app       = { path = "../ndn-rs/crates/app/ndn-app" }
 ndn-security  = { path = "../ndn-rs/crates/security/ndn-security" }
-# Named-time (ndn-sim-studies, dev-only): the convergence studies drive real Timekeepers + beacon
-# wire. ndn-time is in ndn-rs; the runtime + sources live in ndn-ext.
+ndn-routing   = { path = "../ndn-ext/crates/routing/ndn-routing" }
+ndn-face-quic = { path = "../ndn-ext/crates/faces/ndn-face-quic" }
+ndn-discovery-core = { path = "../ndn-rs/crates/forwarding/ndn-discovery-core" }
+ndn-strategy-reach = { path = "../ndn-radio/crates/strategies/ndn-strategy-reach" }
+ndn-coding         = { path = "../ndn-radio/crates/coding/ndn-coding" }
+ndn-pipes          = { path = "../ndn-ext/crates/pipes/ndn-pipes" }
+# Named-time integration tests drive real Timekeepers + beacon wire.
 ndn-time         = { path = "../ndn-rs/crates/core/ndn-time" }
 ndn-time-sources = { path = "../ndn-ext/crates/time/ndn-time-sources" }
 ndn-timekeeper   = { path = "../ndn-ext/crates/time/ndn-timekeeper" }
-ndn-coding       = { path = "../ndn-radio/crates/coding/ndn-coding" }
-# ndn-sim-studies only: the cognition bridge + the bandit/cognitive-radio studies.
-ndn-radio-cognition = { path = "../ndn-radio/crates/faces/ndn-radio-cognition" }
-ndn-pipes        = { path = "../ndn-ext/crates/pipes/ndn-pipes" }
 ndn-sync         = { path = "../ndn-rs/crates/protocols/ndn-sync" }
 # tests/field_faults.rs: the NFD route flags (CAPTURE) and origins a RIB route is installed with.
 ndn-mgmt-wire    = { path = "../ndn-rs/crates/core/ndn-mgmt-wire" }
@@ -122,8 +120,6 @@ anyhow    = "1"
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# WebSocket support
-tokio-tungstenite = { version = "0.26" }
 
 # Logging subscriber (binaries only)
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

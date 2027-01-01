@@ -24,6 +24,8 @@ pub const UDP_HEADER: usize = 8;
 /// Ethernet / managed Wi-Fi IP MTU — the path the fleet's UDP faces ride. A UDP payload above
 /// `1500 - 28 = 1472` bytes is IP-fragmented.
 pub const ETHERNET_IP_MTU: usize = 1500;
+/// Default bounded TX queue capacity (frames) per [`SimFace`].
+pub const DEFAULT_TX_QUEUE_CAPACITY: usize = 256;
 
 /// Link properties for a simulated connection.
 #[derive(Clone, Debug)]
@@ -36,6 +38,12 @@ pub struct LinkConfig {
     pub loss_rate: f64,
     /// Link bandwidth in bits per second. `0` means unlimited.
     pub bandwidth_bps: u64,
+    /// Bounded TX queue depth (in frames) before tail-drop / `SideRefused::Full`.
+    /// `0` uses [`DEFAULT_TX_QUEUE_CAPACITY`].
+    pub queue_capacity: usize,
+    /// Optional queue occupancy threshold (frames) at which outgoing NDN packets are stamped
+    /// with an NDNLPv2 `CongestionMark`.
+    pub ecn_mark_threshold: Option<usize>,
 }
 
 impl Default for LinkConfig {
@@ -45,6 +53,8 @@ impl Default for LinkConfig {
             jitter: Duration::ZERO,
             loss_rate: 0.0,
             bandwidth_bps: 0,
+            queue_capacity: DEFAULT_TX_QUEUE_CAPACITY,
+            ecn_mark_threshold: None,
         }
     }
 }
@@ -62,6 +72,7 @@ impl LinkConfig {
             jitter: Duration::from_micros(100),
             loss_rate: 0.0,
             bandwidth_bps: 1_000_000_000,
+            ..Default::default()
         }
     }
 
@@ -72,6 +83,7 @@ impl LinkConfig {
             jitter: Duration::from_millis(2),
             loss_rate: 0.01,
             bandwidth_bps: 54_000_000,
+            ..Default::default()
         }
     }
 
@@ -82,6 +94,7 @@ impl LinkConfig {
             jitter: Duration::from_millis(5),
             loss_rate: 0.001,
             bandwidth_bps: 100_000_000,
+            ..Default::default()
         }
     }
 
@@ -92,6 +105,7 @@ impl LinkConfig {
             jitter: Duration::from_millis(5),
             loss_rate: 0.05,
             bandwidth_bps: 11_000_000,
+            ..Default::default()
         }
     }
 }
@@ -280,6 +294,7 @@ impl FaceProfile {
                 jitter: Duration::ZERO,
                 loss_rate: 0.0,
                 bandwidth_bps: 1_000_000_000,
+                ..Default::default()
             },
         )
     }
@@ -295,6 +310,7 @@ impl FaceProfile {
                 jitter: Duration::from_micros(200),
                 loss_rate: 0.01,
                 bandwidth_bps: 1_000_000_000,
+                ..Default::default()
             },
         )
     }
@@ -310,6 +326,7 @@ impl FaceProfile {
                 jitter: Duration::ZERO,
                 loss_rate: 0.0,
                 bandwidth_bps: 0,
+                ..Default::default()
             },
         )
     }
@@ -325,6 +342,7 @@ impl FaceProfile {
                 jitter: Duration::from_millis(1),
                 loss_rate: 0.005,
                 bandwidth_bps: 115_200,
+                ..Default::default()
             },
         )
     }
@@ -340,6 +358,7 @@ impl FaceProfile {
                 jitter: Duration::from_millis(5),
                 loss_rate: 0.05,
                 bandwidth_bps: 1_000_000,
+                ..Default::default()
             },
         )
     }
@@ -355,6 +374,7 @@ impl FaceProfile {
                 jitter: Duration::from_millis(2),
                 loss_rate: 0.01,
                 bandwidth_bps: 50_000_000,
+                ..Default::default()
             },
         )
     }
@@ -624,6 +644,7 @@ mod tests {
                 delay: Duration::ZERO, // zero delay ⇒ inline delivery, stable ordering
                 jitter: Duration::ZERO,
                 bandwidth_bps: 0,
+                ..Default::default()
             };
             // Same ids ⇒ same seed ⇒ same drop pattern.
             let (face_a, face_b) = SimLink::pair(FaceId(7), FaceId(8), config, 64);

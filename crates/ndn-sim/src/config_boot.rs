@@ -67,18 +67,66 @@ pub(crate) fn udp_peer(face: &FaceConfig) -> Option<(SocketAddr, UdpPeerBinding)
     }
 }
 
-/// Install `prefix → face` exactly as a `[[route]]` / `nfdc route add` does (origin STATIC,
-/// CHILD_INHERIT, cost 10, via the RIB).
-pub(crate) fn install_route(engine: &ForwarderEngine, prefix: &Name, face: FaceId) {
+/// TCP remote endpoint of a `[[face]] kind = "tcp"` peer entry, if it is one.
+pub(crate) fn tcp_peer(face: &FaceConfig) -> Option<SocketAddr> {
+    match face {
+        FaceConfig::Tcp {
+            remote: Some(remote),
+            ..
+        } => match remote.parse::<SocketAddr>() {
+            Ok(peer) => Some(peer),
+            Err(e) => {
+                tracing::warn!(%remote, error = %e, "ndn-lab: invalid TCP remote in [[face]]; no face");
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+/// TCP listener ports declared via `[[face]] kind = "tcp"` without a `remote`.
+pub(crate) fn tcp_listener_ports(cfg: &ForwarderConfig) -> Vec<u16> {
+    cfg.faces
+        .iter()
+        .filter_map(|f| match f {
+            FaceConfig::Tcp { bind, remote: None } => match bind.as_deref() {
+                None => Some(6363),
+                Some(b) => b.parse::<SocketAddr>().ok().map(|a| a.port()),
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Multicast group key (`"mcast:<group>:<port>"`) of a `[[face]] kind = "multicast"` entry.
+pub(crate) fn multicast_group(face: &FaceConfig) -> Option<String> {
+    match face {
+        FaceConfig::Multicast { group, port, .. } => Some(format!("mcast:{group}:{port}")),
+        _ => None,
+    }
+}
+
+/// Install `prefix → face` with `cost` via the RIB (origin STATIC, CHILD_INHERIT).
+pub(crate) fn install_route_with_cost(
+    engine: &ForwarderEngine,
+    prefix: &Name,
+    face: FaceId,
+    cost: u32,
+) {
     ndn_config::boot::install_routes(
         engine,
         &[RouteConfig {
             prefix: prefix.to_string(),
             face: 0,
-            cost: 10,
+            cost,
         }],
         &[face],
     );
+}
+
+/// Install `prefix → face` with default cost 10 via the RIB (origin STATIC, CHILD_INHERIT).
+pub(crate) fn install_route(engine: &ForwarderEngine, prefix: &Name, face: FaceId) {
+    install_route_with_cost(engine, prefix, face, 10);
 }
 
 /// Install a strategy choice through the `strategy-choice/set` resolver (bare short names such

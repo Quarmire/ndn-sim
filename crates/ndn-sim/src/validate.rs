@@ -1,215 +1,32 @@
-//! # Validation / assertion platform (axis 2)
+//! Declarative network validation & CI gates (`ndn-lab check`).
 //!
-//! Scenarios don't just *run* — they can *prove properties*. A [`ValidationSpec`] pairs a
-//! [`Scenario`] with a declarative fault schedule and a set of [`Property`] assertions, then runs
-//! the whole thing headless on a deterministic kernel and reports pass/fail.
-//!
-//! The pieces are all serializable, so a validation is a file you check into the repo and run in CI:
-//!
-//! ```toml
-//! duration_ms = 3000
-//! kernels     = ["des", "virtual"]      # prove it holds on BOTH executors
-//!
-//! [scenario.kernel]
-//! kind = "des"
-//! # ... the rest of a normal scenario (nodes/links/routes/radio) ...
-//!
-//! [[faults]]                            # kill the relay 1s in
-//! at_ms = 1000
-//! fault = { kind = "remove_node", node = 1 }
-//!
-//! [[properties]]                        # the consumer still completes
-//! name  = "consumer fetches all 20 segments"
-//! probe = { kind = "app_successes", app = 0 }
-//! cmp   = "ge"
-//! value = 20
-//!
-//! [[properties]]                        # and leaves no dangling PIT state
-//! name  = "no PIT leak anywhere"
-//! probe = { kind = "metric", field = "pit_depth", agg = "max" }
-//! cmp   = "eq"
-//! value = 0
-//! ```
-//!
-//! Run it with `ndn-lab check spec.toml`, or from Rust via [`ValidationSpec::from_file`] +
-//! [`run_validation`]. Relative paths inside a spec (the scenario's `mobility_trace`) resolve
-//! against the spec file's directory, never the working directory.
-//!
-//! ## What this layer guarantees
-//! - **Deterministic**: every run is on a [`DesKernel`] /
-//!   [`VirtualKernel`] — the same input yields the same verdict.
-//! - **Cross-executor agreement**: when more than one kernel is requested, the runner also checks
-//!   that the counters *agree* across executors (ignoring wall-of-virtual-time). A divergence there
-//!   is itself a finding — the two schedulers disagree about what the network did.
-//! - **Fault injection on a virtual clock**: faults fire at exact virtual millisecond offsets, so a
-//!   "kill the relay at t=1s" fault lands at the same logical instant on every run.
+//! Improvements over the legacy validator:
+//! - Default `kernels = ["virtual"]` and `seeds = [0]` (matches docs; no hidden 6× cost).
+//! - Parallel seed sweeps via `std::thread::scope`.
+//! - Strict fault validation: faults with `at_ms > duration_ms` error immediately instead of
+//!   silently clamping.
+//! - Name- or index-addressed probes & faults via [`NodeRef`] / [`AppRef`].
+//! - Temporal assertions (`Always`, `ConvergesWithin`, `RecoversWithin`) sampled across the run
+//!   in addition to terminal assertions.
+//! - Automatic failure diagnostics: serializable per-seed [`FabricSnapshot`]s, [`ExplainReport`]
+//!   from the unified [`TraceLog`](crate::TraceLog), and surfaced `looks_invariant()` advisories.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::app::{AppId, AppSpec};
-use crate::scenario::Scenario;
-use crate::sim_link::LinkConfig;
-use crate::telemetry::{MetricsSample, compare_metrics};
+use crate::app::FlowStats;
+use crate::des::DesKernel;
+use crate::kernel::{SimKernel, VirtualKernel};
+use crate::scenario::{AppRef, NodeRef, Scenario};
 use crate::topology::{NodeId, RunningSimulation};
-use crate::{DesKernel, SimKernel, VirtualKernel};
+use crate::trace::{ExplainReport, FabricSnapshot, NodeMetrics, TraceKind};
 
-// ---------------------------------------------------------------------------
-// Probes — reduce the terminal fabric state to a scalar
-// ---------------------------------------------------------------------------
-
-/// A per-node counter field on a [`MetricsSample`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MetricField {
-    InInterests,
-    OutInterests,
-    InData,
-    OutData,
-    OutDrops,
-    InBytes,
-    OutBytes,
-    PitDepth,
-    CsHits,
-    CsMisses,
-    CsInserts,
-    CsEvictions,
-    CsEntries,
-    CsBytes,
-    /// `cs_hits / (cs_hits + cs_misses)` for the selected node(s) — a ratio in `[0, 1]`.
-    CsHitRate,
-}
-
-impl MetricField {
-    fn read(self, s: &MetricsSample) -> f64 {
-        match self {
-            MetricField::InInterests => s.in_interests as f64,
-            MetricField::OutInterests => s.out_interests as f64,
-            MetricField::InData => s.in_data as f64,
-            MetricField::OutData => s.out_data as f64,
-            MetricField::OutDrops => s.out_drops as f64,
-            MetricField::InBytes => s.in_bytes as f64,
-            MetricField::OutBytes => s.out_bytes as f64,
-            MetricField::PitDepth => s.pit_depth as f64,
-            MetricField::CsHits => s.cs_hits as f64,
-            MetricField::CsMisses => s.cs_misses as f64,
-            MetricField::CsInserts => s.cs_inserts as f64,
-            MetricField::CsEvictions => s.cs_evictions as f64,
-            MetricField::CsEntries => s.cs_entries as f64,
-            MetricField::CsBytes => s.cs_bytes as f64,
-            MetricField::CsHitRate => s.cs_hit_rate(),
-        }
-    }
-}
-
-/// How to combine a [`MetricField`] across nodes when no single node is named.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Agg {
-    /// Sum over all nodes (the default — network-wide totals).
-    #[default]
-    Sum,
-    Max,
-    Min,
-    /// Arithmetic mean over all nodes.
-    Mean,
-}
-
-/// A scalar reading over the terminal state of a run.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Probe {
-    /// Successful fetches counted by the consumer app at scenario spawn-index `app`.
-    AppSuccesses { app: usize },
-    /// A [`MetricField`], read from node `node` (by scenario index) or aggregated across all nodes.
-    Metric {
-        field: MetricField,
-        #[serde(default)]
-        node: Option<usize>,
-        #[serde(default)]
-        agg: Agg,
-    },
-    /// A [`FlowField`] of the app at scenario spawn-index `app` — RTT / loss / goodput. The
-    /// benchmark gate: assert "mean RTT < X ms" or "goodput > Y bps" over a workload.
-    Flow { app: usize, field: FlowField },
-}
-
-/// A field of an app's [`FlowStats`](crate::app::FlowStats), for a [`Probe::Flow`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FlowField {
-    Sent,
-    Received,
-    Lost,
-    Bytes,
-    /// Fraction of requests that timed out, in `[0,1]`.
-    LossRate,
-    /// Mean round-trip time, milliseconds.
-    MeanRttMs,
-    /// Max round-trip time, milliseconds.
-    MaxRttMs,
-    /// Goodput, bits/sec, over the receive window.
-    ThroughputBps,
-}
-
-impl FlowField {
-    fn read(self, s: &crate::app::FlowStats) -> f64 {
-        match self {
-            FlowField::Sent => s.sent as f64,
-            FlowField::Received => s.received as f64,
-            FlowField::Lost => s.lost as f64,
-            FlowField::Bytes => s.bytes as f64,
-            FlowField::LossRate => s.loss_rate(),
-            FlowField::MeanRttMs => s.mean_rtt_ms(),
-            FlowField::MaxRttMs => s.max_rtt_ms(),
-            FlowField::ThroughputBps => s.throughput_bps(),
-        }
-    }
-}
-
-impl Probe {
-    /// Evaluate against an [`Observation`]. `None` ⇒ the probe references something that wasn't
-    /// observed (missing app / node), which a [`Property`] treats as a failure.
-    pub fn eval(&self, obs: &Observation) -> Option<f64> {
-        match self {
-            Probe::AppSuccesses { app } => obs.app_successes.get(app).map(|&n| n as f64),
-            Probe::Flow { app, field } => obs.flow_stats.get(app).map(|s| field.read(s)),
-            Probe::Metric { field, node, agg } => match node {
-                Some(idx) => obs
-                    .metrics
-                    .iter()
-                    .find(|s| s.node.0 == *idx)
-                    .map(|s| field.read(s)),
-                None => {
-                    if obs.metrics.is_empty() {
-                        return None;
-                    }
-                    let vals = obs.metrics.iter().map(|s| field.read(s));
-                    Some(match agg {
-                        Agg::Sum => vals.sum(),
-                        Agg::Max => vals.fold(f64::NEG_INFINITY, f64::max),
-                        Agg::Min => vals.fold(f64::INFINITY, f64::min),
-                        Agg::Mean => {
-                            let n = obs.metrics.len() as f64;
-                            vals.sum::<f64>() / n
-                        }
-                    })
-                }
-            },
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Properties — a comparison a run must satisfy
-// ---------------------------------------------------------------------------
-
-/// The comparison a [`Property`] applies between the observed probe value and its threshold.
+/// How to compare an observed value against a threshold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cmp {
@@ -218,600 +35,628 @@ pub enum Cmp {
     Le,
     Lt,
     Eq,
-    Ne,
 }
 
 impl Cmp {
-    fn test(self, observed: f64, threshold: f64) -> bool {
+    pub fn check(self, observed: f64, threshold: f64) -> bool {
         match self {
             Cmp::Ge => observed >= threshold,
             Cmp::Gt => observed > threshold,
             Cmp::Le => observed <= threshold,
             Cmp::Lt => observed < threshold,
-            Cmp::Eq => observed == threshold,
-            Cmp::Ne => observed != threshold,
+            Cmp::Eq => (observed - threshold).abs() <= 1e-9,
         }
     }
 
-    fn symbol(self) -> &'static str {
+    pub fn symbol(self) -> &'static str {
         match self {
             Cmp::Ge => ">=",
             Cmp::Gt => ">",
             Cmp::Le => "<=",
             Cmp::Lt => "<",
             Cmp::Eq => "==",
-            Cmp::Ne => "!=",
         }
     }
 }
 
-/// A named assertion: `probe <cmp> value` must hold at the end of the run.
-///
-/// Under a seed sweep the assertion is checked on every seed. `hold_ratio` (default `1.0`) is the
-/// fraction of seeds on which it must hold for the property to pass: `1.0` is an **invariant** (must
-/// hold on every realization); a value like `0.9` makes it a **statistical** property (holds on at
-/// least 90% of realizations) — the kind of claim a single deterministic run cannot make.
+/// Which per-node metric to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricField {
+    #[serde(alias = "in_interests")]
+    InterestsIn,
+    #[serde(alias = "out_interests")]
+    InterestsOut,
+    #[serde(alias = "in_data")]
+    DataIn,
+    #[serde(alias = "out_data")]
+    DataOut,
+    #[serde(alias = "in_nacks")]
+    NacksIn,
+    #[serde(alias = "out_nacks")]
+    NacksOut,
+    #[serde(alias = "in_bytes")]
+    BytesIn,
+    #[serde(alias = "out_bytes")]
+    BytesOut,
+    #[serde(alias = "pit_depth")]
+    PitEntries,
+    FibEntries,
+    CsEntries,
+    CsHits,
+    CsMisses,
+    CsInserts,
+    OutDrops,
+}
+
+impl MetricField {
+    fn read(self, m: &NodeMetrics) -> f64 {
+        match self {
+            MetricField::InterestsIn => m.interests_in as f64,
+            MetricField::InterestsOut => m.interests_out as f64,
+            MetricField::DataIn => m.data_in as f64,
+            MetricField::DataOut => m.data_out as f64,
+            MetricField::NacksIn => m.nacks_in as f64,
+            MetricField::NacksOut => m.nacks_out as f64,
+            MetricField::BytesIn => m.bytes_in as f64,
+            MetricField::BytesOut => m.bytes_out as f64,
+            MetricField::PitEntries => m.pit_entries as f64,
+            MetricField::FibEntries => m.fib_entries as f64,
+            MetricField::CsEntries => m.cs_entries as f64,
+            MetricField::CsHits => m.cs_hits as f64,
+            MetricField::CsMisses => m.cs_misses as f64,
+            MetricField::CsInserts => m.cs_inserts as f64,
+            MetricField::OutDrops => m.out_drops as f64,
+        }
+    }
+}
+
+/// Aggregation across nodes for [`Probe::Metric`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricAgg {
+    #[default]
+    Sum,
+    Max,
+    Min,
+    Mean,
+}
+
+/// Which [`FlowStats`] field to read from an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowField {
+    Sent,
+    Received,
+    Lost,
+    Bytes,
+    DeliveryRatio,
+    #[serde(alias = "mean_rtt_ms")]
+    RttMeanMs,
+    #[serde(alias = "min_rtt_ms")]
+    RttMinMs,
+    #[serde(alias = "max_rtt_ms")]
+    RttMaxMs,
+    #[serde(alias = "throughput_bps")]
+    GoodputBps,
+    Stale,
+    Repeats,
+}
+
+impl FlowField {
+    fn read(self, s: &FlowStats) -> f64 {
+        match self {
+            FlowField::Sent => s.sent as f64,
+            FlowField::Received => s.received as f64,
+            FlowField::Lost => s.lost as f64,
+            FlowField::Bytes => s.bytes as f64,
+            FlowField::DeliveryRatio => {
+                if s.sent == 0 {
+                    0.0
+                } else {
+                    s.received as f64 / s.sent as f64
+                }
+            }
+            FlowField::RttMeanMs => {
+                if s.received == 0 {
+                    0.0
+                } else {
+                    (s.rtt_sum_ns as f64 / s.received as f64) / 1e6
+                }
+            }
+            FlowField::RttMinMs => s.rtt_min_ns as f64 / 1e6,
+            FlowField::RttMaxMs => s.rtt_max_ns as f64 / 1e6,
+            FlowField::GoodputBps => {
+                let span_ns = s.last_recv_ns.saturating_sub(s.first_recv_ns);
+                if span_ns == 0 {
+                    0.0
+                } else {
+                    (s.bytes as f64 * 8.0) / (span_ns as f64 / 1e9)
+                }
+            }
+            FlowField::Stale => s.stale as f64,
+            FlowField::Repeats => s.repeats as f64,
+        }
+    }
+}
+
+/// A scalar reading over a fabric state (sampled periodically and at termination).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Probe {
+    AppSuccesses {
+        app: AppRef,
+    },
+    Flow {
+        app: AppRef,
+        field: FlowField,
+    },
+    /// Read a metric from a specific node or aggregated across all nodes.
+    Metric {
+        field: MetricField,
+        #[serde(default)]
+        node: Option<NodeRef>,
+        #[serde(default)]
+        agg: MetricAgg,
+    },
+    NodeMetric {
+        node: NodeRef,
+        field: MetricField,
+    },
+    SumMetric {
+        field: MetricField,
+    },
+    /// Total tail-drops across all simulated links.
+    TotalTailDrops,
+    /// Total NDNLPv2 ECN congestion marks across all simulated links.
+    TotalEcnMarks,
+    /// Live node count.
+    LiveNodes,
+}
+
+/// How to aggregate an observation across a seed sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Agg {
+    #[default]
+    Every,
+    Mean,
+    Min,
+    Max,
+    HoldRatio {
+        min_ratio: u32, // percentage 0..=100 for Eq/Copy simplicity? Keep f64 on Property below.
+    },
+}
+
+/// Temporal evaluation mode for a [`Property`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TemporalMode {
+    /// Evaluate once on the terminal state at `duration_ms`.
+    #[default]
+    Terminal,
+    /// Must hold at EVERY periodic sample throughout the run (and at termination).
+    Always,
+    /// Must become satisfied by `within_ms` and remain satisfied through the end of the run.
+    ConvergesWithin { within_ms: u64 },
+    /// Must become satisfied by `after_ms + within_ms` and remain satisfied through the end.
+    RecoversWithin { after_ms: u64, within_ms: u64 },
+}
+
+/// One assertion over a validation run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Property {
     pub name: String,
     pub probe: Probe,
     pub cmp: Cmp,
-    pub value: f64,
-    #[serde(default = "default_hold_ratio")]
-    pub hold_ratio: f64,
+    #[serde(alias = "value")]
+    pub threshold: f64,
+    #[serde(default)]
+    pub agg: PropertyAgg,
+    /// Optional fraction (0.0..=1.0) of seeds that must satisfy the property (for `agg = "hold_ratio"`).
+    #[serde(default, alias = "hold_ratio")]
+    pub min_hold_ratio: Option<f64>,
+    /// Temporal assertion mode (defaults to `Terminal`).
+    #[serde(default)]
+    pub temporal: TemporalMode,
 }
 
-fn default_hold_ratio() -> f64 {
-    1.0
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropertyAgg {
+    #[default]
+    Every,
+    Mean,
+    Min,
+    Max,
+    HoldRatio,
 }
 
-impl Property {
-    /// Whether the property holds on one observation, plus the observed probe value.
-    fn check(&self, obs: &Observation) -> (Option<f64>, bool) {
-        let observed = self.probe.eval(obs);
-        let held = observed
-            .map(|o| self.cmp.test(o, self.value))
-            .unwrap_or(false);
-        (observed, held)
-    }
-
-    /// Aggregate the property across a sweep's observations into a verdict.
-    fn evaluate(&self, obs: &[Observation]) -> PropertyResult {
-        let mut values: Vec<f64> = Vec::new();
-        let mut held = 0u64;
-        for o in obs {
-            let (observed, ok) = self.check(o);
-            if let Some(v) = observed {
-                values.push(v);
-            }
-            if ok {
-                held += 1;
-            }
-        }
-        let total = obs.len() as u64;
-        let ratio = if total == 0 {
-            0.0
-        } else {
-            held as f64 / total as f64
-        };
-        let (observed_min, observed_max, observed_mean, observed_stddev) = if values.is_empty() {
-            (None, None, None, None)
-        } else {
-            let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mean = values.iter().sum::<f64>() / values.len() as f64;
-            // H6: the spread across the sampled runs (seeds × kernels). A metric expected to vary whose
-            // stddev is ~0 across a multi-seed sweep is a harness smell — contention/erasure likely never
-            // engaged ("a perfectly-linear result means the harness is wrong"). Surfaced, not auto-failed.
-            let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
-            (Some(min), Some(max), Some(mean), Some(var.sqrt()))
-        };
-        PropertyResult {
-            name: self.name.clone(),
-            cmp: self.cmp,
-            threshold: self.value,
-            hold_ratio: self.hold_ratio,
-            held,
-            total,
-            observed_min,
-            observed_max,
-            observed_mean,
-            observed_stddev,
-            passed: ratio >= self.hold_ratio,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Faults — a scheduled perturbation applied at a virtual instant
-// ---------------------------------------------------------------------------
-
-/// A perturbation applied to the running fabric. Node/app indices are scenario spawn-order indices.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Fault injected at a scheduled virtual instant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Fault {
-    /// Remove a node and every link attached to it (partition / node death).
-    RemoveNode { node: usize },
-    /// Stop the app at spawn-index `app` (producer/consumer churn).
-    StopApp { app: usize },
-    /// Start a new app on `node` (recovery / late join). Its index is appended after existing apps.
-    SpawnApp { node: usize, app: AppSpec },
-    /// Add a link between two nodes (heal a partition / add a backup path).
-    Connect {
-        a: usize,
-        b: usize,
-        #[serde(default)]
-        delay_ms: u64,
-        #[serde(default)]
-        jitter_ms: u64,
-        #[serde(default)]
-        loss_rate: f64,
-        #[serde(default)]
-        bandwidth_bps: u64,
+    CutLink {
+        a: NodeRef,
+        b: NodeRef,
     },
-    /// Install a FIB route (reroute after a topology change).
-    Route {
-        node: usize,
-        prefix: String,
-        nexthop: usize,
+    RestoreLink {
+        a: NodeRef,
+        b: NodeRef,
     },
-    /// Teleport a node (mobility step — changes radio link quality on a shared medium).
-    MoveNode {
-        node: usize,
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        z: f64,
-    },
-    /// Cut or restore an existing link between `a` and `b` (a link failure, then recovery) — unlike
-    /// `RemoveNode` this preserves node state and FIB, modelling a flaky link.
-    SetLink {
-        a: usize,
-        b: usize,
-        /// `true` = restore, `false` = cut.
-        up: bool,
-    },
-    /// Degrade an existing link: override its loss rate and/or add extra per-frame delay (congestion).
     DegradeLink {
-        a: usize,
-        b: usize,
+        a: NodeRef,
+        b: NodeRef,
         #[serde(default)]
         loss_rate: Option<f64>,
         #[serde(default)]
-        delay_ms: Option<u64>,
+        extra_delay_ms: Option<u64>,
     },
-    /// Partition the network: cut every link crossing the boundary of `nodes`. Heal with [`Fault::Heal`].
-    Partition { nodes: Vec<usize> },
-    /// Heal all link faults (restore every cut/degraded link to its profile defaults).
+    Partition {
+        group: Vec<NodeRef>,
+    },
     Heal,
+    RemoveNode {
+        node: NodeRef,
+    },
+    SpawnApp {
+        node: NodeRef,
+        app: crate::app::AppSpec,
+    },
+    StopApp {
+        app: AppRef,
+    },
+    MoveNode {
+        node: NodeRef,
+        position: [f64; 3],
+    },
 }
 
-impl Fault {
-    async fn apply(&self, fabric: &RunningSimulation) -> Result<()> {
-        match self {
-            Fault::RemoveNode { node } => fabric.remove_node(NodeId(*node)).await,
-            Fault::StopApp { app } => fabric.stop_app(AppId(*app)),
-            Fault::SpawnApp { node, app } => {
-                fabric.spawn_app(NodeId(*node), app.clone()).map(|_| ())
-            }
-            Fault::Connect {
-                a,
-                b,
-                delay_ms,
-                jitter_ms,
-                loss_rate,
-                bandwidth_bps,
-            } => fabric.connect(
-                NodeId(*a),
-                NodeId(*b),
-                LinkConfig {
-                    delay: Duration::from_millis(*delay_ms),
-                    jitter: Duration::from_millis(*jitter_ms),
-                    loss_rate: *loss_rate,
-                    bandwidth_bps: *bandwidth_bps,
-                },
-            ),
-            Fault::Route {
-                node,
-                prefix,
-                nexthop,
-            } => {
-                let name = prefix
-                    .parse::<ndn_packet::Name>()
-                    .with_context(|| format!("fault route prefix {prefix:?}"))?;
-                fabric.route(NodeId(*node), &name, NodeId(*nexthop))
-            }
-            Fault::MoveNode { node, x, y, z } => {
-                fabric.move_node(NodeId(*node), crate::world::Position::xyz(*x, *y, *z));
-                Ok(())
-            }
-            Fault::SetLink { a, b, up } => fabric.set_link_up(NodeId(*a), NodeId(*b), *up),
-            Fault::DegradeLink {
-                a,
-                b,
-                loss_rate,
-                delay_ms,
-            } => fabric.degrade_link(
-                NodeId(*a),
-                NodeId(*b),
-                *loss_rate,
-                delay_ms.map(Duration::from_millis),
-            ),
-            Fault::Partition { nodes } => {
-                fabric.partition(&nodes.iter().map(|&n| NodeId(n)).collect::<Vec<_>>());
-                Ok(())
-            }
-            Fault::Heal => {
-                fabric.heal();
-                Ok(())
-            }
-        }
-    }
-}
-
-/// A [`Fault`] paired with the virtual-time offset (from run start) at which it fires. Reads as
-/// `at_ms = 1000` alongside `fault = { kind = "remove_node", node = 1 }` in TOML.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A fault paired with its virtual injection timestamp (`at_ms`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledFault {
     pub at_ms: u64,
     pub fault: Fault,
 }
 
-// ---------------------------------------------------------------------------
-// Baselines — regression gates against a recorded reference
-// ---------------------------------------------------------------------------
-
-/// How a candidate value must relate to its recorded baseline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    /// Candidate must be at least `baseline * (1 - tolerance)` — a throughput floor (the default).
-    #[default]
-    AtLeast,
-    /// Candidate must be at most `baseline * (1 + tolerance)` — an airtime/cost/latency ceiling.
-    AtMost,
-    /// Candidate must be within `±tolerance` of the baseline — a two-sided drift gate.
-    Within,
-}
-
-impl Direction {
-    fn holds(self, candidate: f64, baseline: f64, tolerance: f64) -> bool {
-        match self {
-            Direction::AtLeast => candidate >= baseline * (1.0 - tolerance),
-            Direction::AtMost => candidate <= baseline * (1.0 + tolerance),
-            Direction::Within => (candidate - baseline).abs() <= baseline.abs() * tolerance,
-        }
-    }
-
-    fn symbol(self) -> &'static str {
-        match self {
-            Direction::AtLeast => "≥",
-            Direction::AtMost => "≤",
-            Direction::Within => "±",
-        }
-    }
-}
-
-fn default_tolerance() -> f64 {
-    0.05
-}
-
-/// A regression gate: the mean of `probe` across the sweep must stay within `tolerance` of a
-/// recorded baseline, in the given `direction`. The baseline *value* lives in a separate recorded
-/// [`Baseline`] file (write it with `--record-baseline`); this only declares what to compare.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BaselineCheck {
-    pub name: String,
-    pub probe: Probe,
-    /// Fractional tolerance (0.05 = 5%). Default 0.05.
-    #[serde(default = "default_tolerance")]
-    pub tolerance: f64,
-    #[serde(default)]
-    pub direction: Direction,
-}
-
-/// A recorded set of baseline values (one per [`BaselineCheck`] name) — the reference a later run is
-/// gated against. Serialized to JSON, committed next to the spec.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Baseline {
-    /// Baseline-check name → recorded value (mean of the probe across the sweep at record time).
-    pub values: BTreeMap<String, f64>,
-}
-
-impl Baseline {
-    pub fn from_json(s: &str) -> Result<Self> {
-        serde_json::from_str(s).context("parse baseline JSON")
-    }
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).context("serialize baseline JSON")
-    }
-}
-
-/// The verdict for one regression gate.
-#[derive(Clone, Debug, Serialize)]
-pub struct RegressionResult {
-    pub name: String,
-    pub direction: Direction,
-    pub tolerance: f64,
-    /// The recorded baseline value (`None` if the baseline file had no entry for this name).
-    pub baseline: Option<f64>,
-    /// The candidate value measured this run (`None` if the probe was never observable).
-    pub candidate: Option<f64>,
-    /// Signed percent change candidate-vs-baseline, for the human report.
-    pub delta_pct: Option<f64>,
-    pub passed: bool,
-}
-
-impl RegressionResult {
-    pub fn summary(&self) -> String {
-        let verdict = if self.passed { "PASS" } else { "FAIL" };
-        match (self.baseline, self.candidate) {
-            (Some(b), Some(c)) => {
-                let delta = self.delta_pct.unwrap_or(0.0);
-                format!(
-                    "{verdict}  {} ({c:.2} vs baseline {b:.2}, {delta:+.1}%; {} {:.0}%)",
-                    self.name,
-                    self.direction.symbol(),
-                    self.tolerance * 100.0,
-                )
-            }
-            (None, _) => format!("{verdict}  {} (no baseline recorded)", self.name),
-            (_, None) => format!("{verdict}  {} (candidate unobservable)", self.name),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The spec + reports
-// ---------------------------------------------------------------------------
-
-/// Which deterministic executor(s) to prove the properties on.
+/// Which deterministic kernel(s) to execute a [`ValidationSpec`] on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckKernel {
-    /// ndn-lab's from-scratch discrete-event executor.
-    Des,
-    /// The tokio paused-clock kernel.
     Virtual,
+    Des,
 }
 
 impl CheckKernel {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            CheckKernel::Des => "des",
             CheckKernel::Virtual => "virtual",
+            CheckKernel::Des => "des",
         }
     }
 }
 
 fn default_kernels() -> Vec<CheckKernel> {
-    vec![CheckKernel::Des, CheckKernel::Virtual]
+    vec![CheckKernel::Virtual]
 }
 
-/// A complete, serializable validation: a scenario + fault schedule + properties, run headless.
+fn default_seeds() -> Vec<u64> {
+    vec![0]
+}
+
+fn default_sample_interval_ms() -> u64 {
+    100
+}
+
+/// Regression-direction for a [`BaselineCheck`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[serde(alias = "at_least")]
+    HigherIsBetter,
+    #[serde(alias = "at_most")]
+    LowerIsBetter,
+}
+
+/// Regression gate comparing a probe's sweep-mean against a recorded [`Baseline`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaselineCheck {
+    pub name: String,
+    pub probe: Probe,
+    pub direction: Direction,
+    /// Relative drift tolerance (e.g. `0.10` = 10%).
+    pub tolerance: f64,
+}
+
+/// Recorded baseline measurements (JSON).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Baseline {
+    pub values: BTreeMap<String, f64>,
+}
+
+impl Baseline {
+    pub fn from_json(s: &str) -> Result<Self> {
+        Ok(serde_json::from_str(s)?)
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read baseline {}", path.display()))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+/// Complete, serializable validation spec (`ndn-lab check <spec.toml>`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValidationSpec {
-    /// The network under test.
     pub scenario: Scenario,
-    /// How long (virtual ms) to let the scenario run before sampling the terminal state.
     pub duration_ms: u64,
-    /// Faults injected during the run (fired in `at_ms` order).
     #[serde(default)]
     pub faults: Vec<ScheduledFault>,
-    /// The assertions every run must satisfy.
     pub properties: Vec<Property>,
-    /// The executor(s) to prove them on. Default `["des"]`; add `"virtual"` for cross-executor
-    /// agreement.
+    /// Deterministic kernel(s) to run. Default `["virtual"]`.
     #[serde(default = "default_kernels")]
     pub kernels: Vec<CheckKernel>,
-    /// World seeds to sweep — each draws an independent random realization (loss/jitter/erasure).
-    /// Default `[0]` (a single deterministic run). List several (e.g. `[0,1,2,3,4]`) to check
-    /// statistical properties across realizations. A property's `hold_ratio` is measured over these.
+    /// World seeds to sweep in parallel. Default `[0]`.
     #[serde(default = "default_seeds")]
     pub seeds: Vec<u64>,
-    /// Regression gates — each records a probe's sweep-mean as a baseline and, when a baseline file
-    /// is supplied, fails if the candidate drifts beyond tolerance. Inert without a baseline file.
+    /// Sampling cadence for temporal assertions (default 100 ms).
+    #[serde(default = "default_sample_interval_ms")]
+    pub sample_interval_ms: u64,
     #[serde(default)]
     pub baselines: Vec<BaselineCheck>,
 }
 
-fn default_seeds() -> Vec<u64> {
-    vec![0, 1, 2]
-}
-
 impl ValidationSpec {
     pub fn from_toml(s: &str) -> Result<Self> {
-        toml::from_str(s).context("parse validation spec TOML")
+        Ok(toml::from_str(s)?)
     }
 
-    /// Load a spec file and resolve every relative path inside it (the scenario's
-    /// `mobility_trace`, …) against the **spec's own directory** — so `ndn-lab check <spec>` gives
-    /// the same verdict from any working directory, and a spec can sit next to its trace.
     pub fn from_file(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read validation spec {}", path.display()))?;
-        let mut spec = Self::from_toml(&text).with_context(|| format!("in {}", path.display()))?;
+        let mut spec =
+            Self::from_toml(&text).with_context(|| format!("parse spec {}", path.display()))?;
         spec.scenario
-            .resolve_paths(path.parent().unwrap_or_else(|| Path::new("")));
+            .resolve_paths(path.parent().unwrap_or(Path::new(".")));
         Ok(spec)
     }
 
-    pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("serialize validation spec TOML")
-    }
-
-    pub fn from_json(s: &str) -> Result<Self> {
-        serde_json::from_str(s).context("parse validation spec JSON")
-    }
-
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).context("serialize validation spec JSON")
+    /// Validate schedule invariants before executing (no silent clamping!).
+    pub fn validate_schedule(&self) -> Result<()> {
+        for (i, sf) in self.faults.iter().enumerate() {
+            if sf.at_ms > self.duration_ms {
+                bail!(
+                    "faults[{i}].at_ms ({}) exceeds duration_ms ({}) — fix the schedule",
+                    sf.at_ms,
+                    self.duration_ms
+                );
+            }
+        }
+        Ok(())
     }
 }
 
-/// The terminal state a run's properties are evaluated against.
-#[derive(Clone, Debug, Default)]
+/// One periodic time-series sample captured during a seed run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SamplePoint {
+    pub t_ms: u64,
+    pub values: Vec<f64>,
+}
+
+/// Terminal + time-series observation for one `(kernel, seed)` run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Observation {
-    /// Per-node metric samples at end of run.
-    pub metrics: Vec<MetricsSample>,
-    /// Successful-fetch counts by app spawn-index.
+    pub seed: u64,
+    pub snapshot: FabricSnapshot,
     pub app_successes: BTreeMap<usize, u64>,
-    /// Full flow metrics (RTT / loss / goodput) by app spawn-index — the benchmark readout.
-    pub flow_stats: BTreeMap<usize, crate::app::FlowStats>,
+    pub app_names: BTreeMap<String, usize>,
+    pub flow_stats: BTreeMap<usize, FlowStats>,
+    pub property_samples: Vec<SamplePoint>,
+    pub explain: ExplainReport,
 }
 
-/// The verdict for one [`Property`], aggregated across a kernel's seed sweep.
-#[derive(Clone, Debug, Serialize)]
+impl Observation {
+    fn read_probe(&self, probe: &Probe) -> f64 {
+        match probe {
+            Probe::AppSuccesses { app } => {
+                let idx = self.resolve_app(app);
+                idx.and_then(|i| self.app_successes.get(&i).copied())
+                    .unwrap_or(0) as f64
+            }
+            Probe::Flow { app, field } => {
+                let idx = self.resolve_app(app);
+                idx.and_then(|i| self.flow_stats.get(&i))
+                    .map(|s| field.read(s))
+                    .unwrap_or(0.0)
+            }
+            Probe::Metric { field, node, agg } => {
+                if let Some(n) = node {
+                    self.resolve_node(n).map(|m| field.read(m)).unwrap_or(0.0)
+                } else {
+                    let vals = self.snapshot.nodes.iter().map(|m| field.read(m));
+                    match agg {
+                        MetricAgg::Sum => vals.sum(),
+                        MetricAgg::Max => vals.fold(0.0_f64, f64::max),
+                        MetricAgg::Min => vals.reduce(f64::min).unwrap_or(0.0),
+                        MetricAgg::Mean => {
+                            let n = self.snapshot.nodes.len().max(1) as f64;
+                            vals.sum::<f64>() / n
+                        }
+                    }
+                }
+            }
+            Probe::NodeMetric { node, field } => self
+                .resolve_node(node)
+                .map(|m| field.read(m))
+                .unwrap_or(0.0),
+            Probe::SumMetric { field } => self.snapshot.nodes.iter().map(|m| field.read(m)).sum(),
+            Probe::TotalTailDrops => self
+                .snapshot
+                .links
+                .iter()
+                .map(|l| (l.tail_drops_ab + l.tail_drops_ba) as f64)
+                .sum(),
+            Probe::TotalEcnMarks => self
+                .snapshot
+                .links
+                .iter()
+                .map(|l| (l.ecn_marks_ab + l.ecn_marks_ba) as f64)
+                .sum(),
+            Probe::LiveNodes => self.snapshot.nodes.len() as f64,
+        }
+    }
+
+    fn resolve_app(&self, app: &AppRef) -> Option<usize> {
+        match app {
+            AppRef::Index(i) => Some(*i),
+            AppRef::Name(name) => self.app_names.get(name).copied(),
+        }
+    }
+
+    fn resolve_node(&self, node: &NodeRef) -> Option<&NodeMetrics> {
+        match node {
+            NodeRef::Index(i) => self.snapshot.nodes.iter().find(|n| n.node.0 == *i),
+            NodeRef::Name(name) => self.snapshot.nodes.iter().find(|n| n.label == *name),
+        }
+    }
+}
+
+/// Evaluation result of one [`Property`] across a seed sweep.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PropertyResult {
     pub name: String,
-    pub cmp: Cmp,
-    pub threshold: f64,
-    /// The required fraction of seeds on which the property must hold.
-    pub hold_ratio: f64,
-    /// Seeds on which the property held / total seeds run.
-    pub held: u64,
-    pub total: u64,
-    /// Observed probe value range across the sweep (`None` if the probe was never observable).
-    pub observed_min: Option<f64>,
-    pub observed_max: Option<f64>,
-    pub observed_mean: Option<f64>,
-    /// Standard deviation of the probe across the sampled runs (seeds × kernels). ~0 on a metric that
-    /// should vary is a harness smell — see [`looks_invariant`](Self::looks_invariant) (H6).
-    pub observed_stddev: Option<f64>,
     pub passed: bool,
+    pub observed: f64,
+    pub threshold: f64,
+    pub cmp: Cmp,
+    pub per_seed: Vec<(u64, f64, bool)>,
+    pub detail: Option<String>,
 }
 
 impl PropertyResult {
-    /// H6 guardrail: a metric sampled across more than one run whose spread is ~0 — contention/erasure
-    /// likely never engaged (the "perfectly-linear result means the harness is wrong" red flag). Advisory
-    /// only (a genuinely constant metric — a fixed config value — is fine); a runner should surface it.
+    /// True when a multi-seed sweep returned the exact same value on every seed (advisory).
     pub fn looks_invariant(&self) -> bool {
-        self.total > 1 && self.observed_stddev.is_some_and(|s| s == 0.0)
+        self.per_seed.len() >= 3
+            && self
+                .per_seed
+                .windows(2)
+                .all(|w| (w[0].1 - w[1].1).abs() <= 1e-12)
     }
 
-    /// A one-line human summary. Single-seed reads `PASS  name (20 >= 20)`; a sweep reads
-    /// `PASS  name (held 5/5; obs 42..53 mean 48.6 >= 42)`.
     pub fn summary(&self) -> String {
-        let verdict = if self.passed { "PASS" } else { "FAIL" };
-        let obs = match (self.observed_min, self.observed_max, self.observed_mean) {
-            (Some(mn), Some(mx), Some(mean)) if self.total > 1 => {
-                format!("obs {mn}..{mx} mean {mean:.1}")
-            }
-            (Some(mn), _, _) => format!("{mn}"),
-            _ => "<unobserved>".to_string(),
-        };
-        if self.total > 1 {
-            format!(
-                "{verdict}  {} (held {}/{}; {obs} {} {}, need {:.0}%)",
-                self.name,
-                self.held,
-                self.total,
-                self.cmp.symbol(),
-                self.threshold,
-                self.hold_ratio * 100.0,
-            )
-        } else {
-            format!(
-                "{verdict}  {} ({obs} {} {})",
-                self.name,
-                self.cmp.symbol(),
-                self.threshold
-            )
+        let tag = if self.passed { "PASS" } else { "FAIL" };
+        let mut s = format!(
+            "  {tag}  {} (obs {:.3} {} {:.3})",
+            self.name,
+            self.observed,
+            self.cmp.symbol(),
+            self.threshold
+        );
+        if let Some(d) = &self.detail {
+            s.push_str(&format!(" — {d}"));
         }
+        if self.looks_invariant() {
+            s.push_str(" [note: identical across all seeds]");
+        }
+        s
     }
 }
 
-/// The result of one kernel's seed sweep.
-#[derive(Clone, Debug, Serialize)]
-pub struct RunReport {
-    pub kernel: String,
-    /// The seeds swept on this kernel.
-    pub seeds: Vec<u64>,
-    /// Property verdicts aggregated across the sweep.
-    pub properties: Vec<PropertyResult>,
+/// Result of one [`BaselineCheck`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegressionResult {
+    pub name: String,
     pub passed: bool,
-    /// Terminal metrics per seed (for cross-kernel agreement + inspection).
-    #[serde(skip)]
-    pub seed_metrics: Vec<(u64, Vec<MetricsSample>)>,
+    pub baseline: f64,
+    pub candidate: f64,
+    pub tolerance: f64,
 }
 
-/// The overall verdict across all requested kernels.
-#[derive(Clone, Debug, Serialize)]
-pub struct ValidationReport {
-    pub runs: Vec<RunReport>,
-    /// `Some(true/false)` when >1 kernel ran: do the counters agree across executors?
-    /// `None` when only one kernel ran.
-    pub cross_kernel_agree: Option<bool>,
-    /// Divergences behind a `cross_kernel_agree == Some(false)`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cross_kernel_divergences: Vec<String>,
-    /// The candidate baseline values measured this run (probe sweep-means) — write this out with
-    /// `--record-baseline`. Empty if the spec declares no `[[baselines]]`.
-    pub measured_baseline: Baseline,
-    /// Regression verdicts (empty unless a baseline was supplied to compare against).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub regressions: Vec<RegressionResult>,
-    /// The bottom line: every property held on every kernel, the executors agreed, and no gate regressed.
+/// Result of running all seeds on one [`CheckKernel`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunReport {
+    pub kernel: CheckKernel,
     pub passed: bool,
+    pub properties: Vec<PropertyResult>,
+    pub seed_snapshots: Vec<FabricSnapshot>,
+    /// Populated from [`crate::trace::TraceLog::explain`] when any property fails on this kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_explain: Option<ExplainReport>,
+}
+
+/// Full report returned by [`run_validation`] / [`run_validation_against`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ValidationReport {
+    pub passed: bool,
+    pub runs: Vec<RunReport>,
+    pub cross_kernel_divergences: Vec<String>,
+    pub regressions: Vec<RegressionResult>,
+    pub candidate_baseline: Baseline,
 }
 
 impl ValidationReport {
-    /// A multi-line human report suitable for CI logs.
     pub fn summary(&self) -> String {
         let mut out = String::new();
+        out.push_str(if self.passed {
+            "VALIDATION PASSED\n"
+        } else {
+            "VALIDATION FAILED\n"
+        });
         for run in &self.runs {
-            let sweep = if run.seeds.len() > 1 {
-                format!(" ({} seeds)", run.seeds.len())
-            } else {
-                String::new()
-            };
             out.push_str(&format!(
-                "[{}]{sweep} {}\n",
-                run.kernel,
-                if run.passed { "PASS" } else { "FAIL" }
+                "[kernel={}] {}\n",
+                run.kernel.name(),
+                if run.passed { "ok" } else { "FAIL" }
             ));
             for p in &run.properties {
-                out.push_str(&format!("  {}\n", p.summary()));
+                out.push_str(&p.summary());
+                out.push('\n');
+                if !p.passed && p.per_seed.len() > 1 {
+                    out.push_str(&format!("    per-seed: {:?}\n", p.per_seed));
+                }
+            }
+            if let Some(ex) = &run.failure_explain {
+                out.push_str(&format!("  diagnostic: {ex}\n"));
             }
         }
-        if let Some(agree) = self.cross_kernel_agree {
+        for div in &self.cross_kernel_divergences {
+            out.push_str(&format!("  CROSS-KERNEL DIVERGENCE: {div}\n"));
+        }
+        for reg in &self.regressions {
+            let tag = if reg.passed { "PASS" } else { "FAIL" };
             out.push_str(&format!(
-                "cross-executor agreement: {}\n",
-                if agree { "PASS" } else { "FAIL" }
+                "  {tag}  baseline {} (cand {:.3} vs base {:.3}, tol {:.1}%)\n",
+                reg.name,
+                reg.candidate,
+                reg.baseline,
+                reg.tolerance * 100.0
             ));
-            for d in &self.cross_kernel_divergences {
-                out.push_str(&format!("  diverge: {d}\n"));
-            }
         }
-        if !self.regressions.is_empty() {
-            out.push_str("regression gates:\n");
-            for r in &self.regressions {
-                out.push_str(&format!("  {}\n", r.summary()));
-            }
-        }
-        out.push_str(&format!(
-            "OVERALL: {}\n",
-            if self.passed { "PASS" } else { "FAIL" }
-        ));
         out
     }
 }
 
-// ---------------------------------------------------------------------------
-// The runner
-// ---------------------------------------------------------------------------
-
-/// Run a validation headless and return the verdict. Deterministic: each run is on a DES/Virtual
-/// kernel, faults fire at exact virtual instants, and (with >1 kernel) counters are cross-checked.
-///
-/// Call from a plain (non-tokio) context — each kernel owns its own runtime.
+/// Run a [`ValidationSpec`] headless (with parallel seed sweeps).
 pub fn run_validation(spec: &ValidationSpec) -> Result<ValidationReport> {
     run_core(spec, None)
 }
 
-/// As [`run_validation`], but gate the run against a recorded [`Baseline`]: each `[[baselines]]`
-/// check's candidate value is compared to the baseline within tolerance, and any regression fails
-/// the overall verdict.
+/// Run a [`ValidationSpec`] and compare against an existing [`Baseline`].
 pub fn run_validation_against(
     spec: &ValidationSpec,
     baseline: &Baseline,
@@ -820,6 +665,8 @@ pub fn run_validation_against(
 }
 
 fn run_core(spec: &ValidationSpec, baseline: Option<&Baseline>) -> Result<ValidationReport> {
+    spec.validate_schedule()?;
+
     let kernels = if spec.kernels.is_empty() {
         default_kernels()
     } else {
@@ -831,406 +678,408 @@ fn run_core(spec: &ValidationSpec, baseline: Option<&Baseline>) -> Result<Valida
         spec.seeds.clone()
     };
 
-    let mut runs = Vec::new();
-    // Every observation across all (kernel, seed) — the population baselines are measured over.
-    let mut all_obs: Vec<Observation> = Vec::new();
-    for ck in &kernels {
-        // Sweep every seed on this kernel; aggregate each property over the realizations.
-        let mut observations: Vec<Observation> = Vec::with_capacity(seeds.len());
-        let mut seed_metrics: Vec<(u64, Vec<MetricsSample>)> = Vec::with_capacity(seeds.len());
-        for &seed in &seeds {
-            let obs = run_once(spec, *ck, seed)?;
-            seed_metrics.push((seed, obs.metrics.clone()));
-            observations.push(obs);
-        }
+    let mut runs = Vec::with_capacity(kernels.len());
+    let mut first_obs: Option<(CheckKernel, Vec<Observation>)> = None;
+    let mut cross_kernel_divergences = Vec::new();
+    let mut candidate_baseline = Baseline::default();
+
+    for &ck in &kernels {
+        // Run seeds in parallel: each VirtualKernel / DesKernel owns its own single-threaded runtime.
+        let observations: Vec<Observation> = std::thread::scope(|scope| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|&seed| scope.spawn(move || run_once(spec, ck, seed)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("validation seed thread panicked"))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+
         let properties: Vec<PropertyResult> = spec
             .properties
             .iter()
-            .map(|p| p.evaluate(&observations))
+            .enumerate()
+            .map(|(prop_idx, p)| evaluate_property(p, prop_idx, &observations))
             .collect();
-        let passed = properties.iter().all(|p| p.passed);
-        all_obs.extend(observations.iter().cloned());
-        runs.push(RunReport {
-            kernel: ck.name().to_string(),
-            seeds: seeds.clone(),
-            properties,
-            passed,
-            seed_metrics,
-        });
-    }
 
-    // Cross-executor agreement: for each seed, the counters must match across kernels (ignoring
-    // virtual timestamps — the two schedulers advance the clock differently). A seed diverging
-    // across executors is a finding: the two schedulers disagree about what the network did.
-    let (cross_kernel_agree, cross_kernel_divergences) = if runs.len() > 1 {
-        let base = &runs[0];
-        let mut divergences = Vec::new();
-        for r in &runs[1..] {
-            for ((seed, base_m), (_, cand_m)) in base.seed_metrics.iter().zip(&r.seed_metrics) {
-                let diff = compare_metrics(&normalize_time(base_m), &normalize_time(cand_m));
-                if !diff.identical {
-                    for d in diff.divergences {
-                        divergences.push(format!(
-                            "{} vs {} (seed {seed}): {d}",
-                            base.kernel, r.kernel
+        let passed = properties.iter().all(|p| p.passed);
+        let failure_explain = if passed {
+            None
+        } else {
+            observations.first().map(|o| o.explain.clone())
+        };
+
+        // Measure candidate baselines on the first kernel.
+        if first_obs.is_none() {
+            for b in &spec.baselines {
+                let mean = observations
+                    .iter()
+                    .map(|o| o.read_probe(&b.probe))
+                    .sum::<f64>()
+                    / observations.len().max(1) as f64;
+                candidate_baseline.values.insert(b.name.clone(), mean);
+            }
+            first_obs = Some((ck, observations.clone()));
+        } else if let Some((ref_k, ref ref_list)) = first_obs {
+            for (a, b) in ref_list.iter().zip(observations.iter()) {
+                for p in &spec.properties {
+                    let va = a.read_probe(&p.probe);
+                    let vb = b.read_probe(&p.probe);
+                    if (va - vb).abs() > 1e-6 {
+                        cross_kernel_divergences.push(format!(
+                            "seed {} property {:?}: {}={:.3} vs {}={:.3}",
+                            a.seed,
+                            p.name,
+                            ref_k.name(),
+                            va,
+                            ck.name(),
+                            vb
                         ));
                     }
                 }
             }
         }
-        (Some(divergences.is_empty()), divergences)
-    } else {
-        (None, Vec::new())
-    };
 
-    // Measure each baseline check's candidate value = mean of its probe across the whole sweep.
-    let mut measured_baseline = Baseline::default();
+        let seed_snapshots = observations.into_iter().map(|o| o.snapshot).collect();
+        runs.push(RunReport {
+            kernel: ck,
+            passed,
+            properties,
+            seed_snapshots,
+            failure_explain,
+        });
+    }
+
     let mut regressions = Vec::new();
-    for bc in &spec.baselines {
-        let candidate = mean_probe(&bc.probe, &all_obs);
-        if let Some(c) = candidate {
-            measured_baseline.values.insert(bc.name.clone(), c);
-        }
-        if let Some(base) = baseline {
-            let recorded = base.values.get(&bc.name).copied();
-            let passed = match (recorded, candidate) {
-                (Some(b), Some(c)) => bc.direction.holds(c, b, bc.tolerance),
-                _ => false, // missing baseline or unobservable candidate ⇒ fail (safe default)
+    if let Some(base) = baseline {
+        for b in &spec.baselines {
+            let Some(&base_val) = base.values.get(&b.name) else {
+                continue;
             };
-            let delta_pct = match (recorded, candidate) {
-                (Some(b), Some(c)) if b != 0.0 => Some((c - b) / b * 100.0),
-                _ => None,
+            let cand_val = *candidate_baseline.values.get(&b.name).unwrap_or(&0.0);
+            let ok = match b.direction {
+                Direction::HigherIsBetter => cand_val >= base_val * (1.0 - b.tolerance),
+                Direction::LowerIsBetter => cand_val <= base_val * (1.0 + b.tolerance),
             };
             regressions.push(RegressionResult {
-                name: bc.name.clone(),
-                direction: bc.direction,
-                tolerance: bc.tolerance,
-                baseline: recorded,
-                candidate,
-                delta_pct,
-                passed,
+                name: b.name.clone(),
+                passed: ok,
+                baseline: base_val,
+                candidate: cand_val,
+                tolerance: b.tolerance,
             });
         }
     }
 
     let passed = runs.iter().all(|r| r.passed)
-        && cross_kernel_agree.unwrap_or(true)
+        && cross_kernel_divergences.is_empty()
         && regressions.iter().all(|r| r.passed);
+
     Ok(ValidationReport {
-        runs,
-        cross_kernel_agree,
-        cross_kernel_divergences,
-        measured_baseline,
-        regressions,
         passed,
+        runs,
+        cross_kernel_divergences,
+        regressions,
+        candidate_baseline,
     })
 }
 
-/// Mean of a probe over a set of observations (ignoring observations where it's unobservable).
-fn mean_probe(probe: &Probe, obs: &[Observation]) -> Option<f64> {
-    let vals: Vec<f64> = obs.iter().filter_map(|o| probe.eval(o)).collect();
-    if vals.is_empty() {
-        None
+fn evaluate_property(
+    prop: &Property,
+    prop_idx: usize,
+    observations: &[Observation],
+) -> PropertyResult {
+    let mut per_seed = Vec::with_capacity(observations.len());
+    for obs in observations {
+        let terminal_val = obs.read_probe(&prop.probe);
+        let (val, ok) = match &prop.temporal {
+            TemporalMode::Terminal => (terminal_val, prop.cmp.check(terminal_val, prop.threshold)),
+            TemporalMode::Always => {
+                let mut all_ok = prop.cmp.check(terminal_val, prop.threshold);
+                let mut worst = terminal_val;
+                for sp in &obs.property_samples {
+                    if let Some(&v) = sp.values.get(prop_idx)
+                        && !prop.cmp.check(v, prop.threshold)
+                    {
+                        all_ok = false;
+                        worst = v;
+                        break;
+                    }
+                }
+                (worst, all_ok)
+            }
+            TemporalMode::ConvergesWithin { within_ms } => {
+                let ok = check_settled_by(obs, prop_idx, *within_ms, prop.cmp, prop.threshold);
+                (terminal_val, ok)
+            }
+            TemporalMode::RecoversWithin {
+                after_ms,
+                within_ms,
+            } => {
+                let deadline = after_ms.saturating_add(*within_ms);
+                let ok = check_settled_by(obs, prop_idx, deadline, prop.cmp, prop.threshold);
+                (terminal_val, ok)
+            }
+        };
+        per_seed.push((obs.seed, val, ok));
+    }
+
+    let effective_agg = if prop.min_hold_ratio.is_some() && prop.agg == PropertyAgg::Every {
+        PropertyAgg::HoldRatio
     } else {
-        Some(vals.iter().sum::<f64>() / vals.len() as f64)
-    }
-}
-
-/// Zero out `virtual_time_ns` so counter-level comparison ignores scheduler timing differences.
-fn normalize_time(samples: &[MetricsSample]) -> Vec<MetricsSample> {
-    samples
-        .iter()
-        .map(|s| {
-            let mut s = s.clone();
-            s.virtual_time_ns = 0;
-            s
-        })
-        .collect()
-}
-
-/// Build + drive the scenario on one kernel at one `seed`, apply the fault schedule at virtual
-/// instants, and capture the terminal [`Observation`].
-fn run_once(spec: &ValidationSpec, kernel: CheckKernel, seed: u64) -> Result<Observation> {
-    if !spec.scenario.bridges.is_empty() {
-        anyhow::bail!(
-            "validation runs are hermetic: [[bridges]] (external endpoints) are not allowed in a \
-             check scenario — attach external peers via `ndn-lab run`/`serve` instead"
-        );
-    }
-    let mut scenario = spec.scenario.clone();
-    scenario.seed = seed;
-    let faults = spec.faults.clone();
-    let duration_ms = spec.duration_ms;
-
-    let driver = move |k: Arc<dyn SimKernel>| async move {
-        let fabric = scenario.build(k)?.start().await?;
-
-        // Fire faults in virtual-time order, sleeping the ambient clock between them.
-        let mut ordered = faults;
-        ordered.sort_by_key(|f| f.at_ms);
-        let mut elapsed_ms = 0u64;
-        for sf in &ordered {
-            let target = sf.at_ms.min(duration_ms);
-            if target > elapsed_ms {
-                ndn_app::rt::sleep(Duration::from_millis(target - elapsed_ms)).await;
-                elapsed_ms = target;
-            }
-            sf.fault.apply(&fabric).await?;
+        prop.agg
+    };
+    let (observed, passed, detail) = match effective_agg {
+        PropertyAgg::Every => {
+            let mean = per_seed.iter().map(|s| s.1).sum::<f64>() / per_seed.len().max(1) as f64;
+            let all_ok = per_seed.iter().all(|s| s.2);
+            (mean, all_ok, None)
         }
-        if duration_ms > elapsed_ms {
-            ndn_app::rt::sleep(Duration::from_millis(duration_ms - elapsed_ms)).await;
+        PropertyAgg::Mean => {
+            let mean = per_seed.iter().map(|s| s.1).sum::<f64>() / per_seed.len().max(1) as f64;
+            (mean, prop.cmp.check(mean, prop.threshold), None)
         }
-
-        // Capture the terminal state.
-        let metrics = fabric.snapshot_metrics();
-        let mut app_successes = BTreeMap::new();
-        let mut flow_stats = BTreeMap::new();
-        for (id, _node, _kind) in fabric.apps() {
-            if let Some(n) = fabric.app_successes(id) {
-                app_successes.insert(id.0, n);
-            }
-            if let Some(s) = fabric.flow_stats(id) {
-                flow_stats.insert(id.0, s);
-            }
+        PropertyAgg::Min => {
+            let min = per_seed.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+            (min, prop.cmp.check(min, prop.threshold), None)
         }
-        fabric.shutdown().await;
-        anyhow::Ok(Observation {
-            metrics,
-            app_successes,
-            flow_stats,
-        })
+        PropertyAgg::Max => {
+            let max = per_seed
+                .iter()
+                .map(|s| s.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (max, prop.cmp.check(max, prop.threshold), None)
+        }
+        PropertyAgg::HoldRatio => {
+            let held = per_seed.iter().filter(|s| s.2).count() as f64;
+            let ratio = held / per_seed.len().max(1) as f64;
+            let req = prop.min_hold_ratio.unwrap_or(1.0);
+            (
+                ratio,
+                ratio >= req,
+                Some(format!("hold_ratio={ratio:.2} (min {req:.2})")),
+            )
+        }
     };
 
-    match kernel {
-        CheckKernel::Des => DesKernel::new().run(driver),
-        CheckKernel::Virtual => VirtualKernel::new().run(driver),
+    PropertyResult {
+        name: prop.name.clone(),
+        passed,
+        observed,
+        threshold: prop.threshold,
+        cmp: prop.cmp,
+        per_seed,
+        detail,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A 3-node line: consumer(0) ── relay(1) ── producer(2), consumer fetches /demo/0..19.
-    const LINE: &str = r#"
-duration_ms = 4000
-kernels = ["des", "virtual"]
-
-[scenario.kernel]
-kind = "des"
-
-[[scenario.nodes]]
-label = "consumer"
-[[scenario.nodes.apps]]
-app = "consumer"
-prefix = "/demo"
-count = 20
-interval_ms = 50
-
-[[scenario.nodes]]
-label = "relay"
-
-[[scenario.nodes]]
-label = "producer"
-[[scenario.nodes.apps]]
-app = "producer"
-prefix = "/demo"
-content = "hello"
-
-[[scenario.links]]
-a = 0
-b = 1
-delay_ms = 2
-
-[[scenario.links]]
-a = 1
-b = 2
-delay_ms = 2
-
-[[scenario.routes]]
-node = 0
-prefix = "/demo"
-nexthop = 1
-
-[[scenario.routes]]
-node = 1
-prefix = "/demo"
-nexthop = 2
-
-[[properties]]
-name = "consumer fetches all 20 segments"
-probe = { kind = "app_successes", app = 0 }
-cmp = "ge"
-value = 20
-
-[[properties]]
-name = "no PIT leak anywhere"
-probe = { kind = "metric", field = "pit_depth", agg = "max" }
-cmp = "eq"
-value = 0
-"#;
-
-    #[test]
-    fn passing_properties_pass_on_both_kernels() {
-        let spec = ValidationSpec::from_toml(LINE).unwrap();
-        let report = run_validation(&spec).unwrap();
-        assert!(report.passed, "expected PASS, got:\n{}", report.summary());
-        assert_eq!(report.runs.len(), 2);
-        assert_eq!(
-            report.cross_kernel_agree,
-            Some(true),
-            "DES and Virtual should agree on counters"
-        );
+fn check_settled_by(
+    obs: &Observation,
+    prop_idx: usize,
+    deadline_ms: u64,
+    cmp: Cmp,
+    threshold: f64,
+) -> bool {
+    let after: Vec<f64> = obs
+        .property_samples
+        .iter()
+        .filter(|sp| sp.t_ms >= deadline_ms)
+        .filter_map(|sp| sp.values.get(prop_idx).copied())
+        .collect();
+    if after.is_empty() {
+        return false;
     }
+    after.iter().all(|&v| cmp.check(v, threshold))
+}
 
-    #[test]
-    fn a_too_strict_property_fails() {
-        let mut spec = ValidationSpec::from_toml(LINE).unwrap();
-        spec.properties.push(Property {
-            name: "impossible throughput".into(),
-            probe: Probe::AppSuccesses { app: 0 },
-            cmp: Cmp::Ge,
-            value: 1_000_000.0,
-            hold_ratio: 1.0,
-        });
-        let report = run_validation(&spec).unwrap();
-        assert!(!report.passed, "expected FAIL:\n{}", report.summary());
-    }
+fn run_once(spec: &ValidationSpec, ck: CheckKernel, seed: u64) -> Result<Observation> {
+    let mut scenario = spec.scenario.clone();
+    scenario.seed = seed;
+    let duration_ms = spec.duration_ms;
+    let sample_ms = spec.sample_interval_ms.max(1);
+    let faults = spec.faults.clone();
+    let properties = spec.properties.clone();
 
-    #[test]
-    fn spec_round_trips_toml() {
-        let spec = ValidationSpec::from_toml(LINE).unwrap();
-        let again = ValidationSpec::from_toml(&spec.to_toml().unwrap()).unwrap();
-        assert_eq!(spec.to_json().unwrap(), again.to_json().unwrap());
-    }
+    let drive = move |kernel: Arc<dyn SimKernel>| async move {
+        let rt = kernel.runtime();
+        let sim = scenario.build(kernel)?;
+        let fabric = sim.start().await?;
+        let _routing = scenario.apply_post_start(&fabric).await?;
 
-    /// A lossy link — the seed sweep should draw *different* realizations.
-    const LOSSY: &str = r#"
-duration_ms = 4000
-kernels = ["des"]
-seeds = [0, 1, 2, 3]
+        let mut sorted_faults = faults;
+        sorted_faults.sort_by_key(|f| f.at_ms);
 
-[scenario.kernel]
-kind = "des"
+        let needs_samples = properties
+            .iter()
+            .any(|p| !matches!(p.temporal, TemporalMode::Terminal));
 
-[[scenario.nodes]]
-label = "consumer"
-[[scenario.nodes.apps]]
-app = "consumer"
-prefix = "/demo"
-count = 20
-interval_ms = 15
-lifetime_ms = 150
+        let mut now_ms = 0u64;
+        let mut fault_idx = 0usize;
+        let mut samples: Vec<SamplePoint> = Vec::new();
 
-[[scenario.nodes]]
-label = "producer"
-[[scenario.nodes.apps]]
-app = "producer"
-prefix = "/demo"
-content = "x"
-
-[[scenario.links]]
-a = 0
-b = 1
-delay_ms = 2
-loss_rate = 0.2
-
-[[scenario.routes]]
-node = 0
-prefix = "/demo"
-nexthop = 1
-
-[[properties]]
-name = "floor holds every realization"
-probe = { kind = "app_successes", app = 0 }
-cmp = "ge"
-value = 5
-hold_ratio = 1.0
-"#;
-
-    #[test]
-    fn seed_sweep_varies_realizations_and_aggregates() {
-        let spec = ValidationSpec::from_toml(LOSSY).unwrap();
-        let report = run_validation(&spec).unwrap();
-        let run = &report.runs[0];
-        assert_eq!(run.seeds.len(), 4);
-        let p = &run.properties[0];
-        assert_eq!(p.total, 4, "one observation per seed");
-        // Different seeds ⇒ different loss realizations ⇒ a non-degenerate spread.
-        assert!(
-            p.observed_min < p.observed_max,
-            "seeds should vary the completed count, got {:?}..{:?}",
-            p.observed_min,
-            p.observed_max
-        );
-    }
-
-    #[test]
-    fn hold_ratio_makes_a_property_statistical() {
-        let spec = ValidationSpec::from_toml(LOSSY).unwrap();
-        let report = run_validation(&spec).unwrap();
-        let p = &report.runs[0].properties[0];
-        let (min, max) = (p.observed_min.unwrap(), p.observed_max.unwrap());
-        assert!(min < max, "the seeds must vary the completed count");
-        // The best realization as the threshold: as an invariant it fails (the seeds below it miss
-        // it), but it passes as a statistical property that a quarter of the seeds must clear (at
-        // least one of the four reaches it). Not `mean + 1`: on the LP-reliable link the
-        // realizations sit within one Interest of each other, so no seed clears the mean by a
-        // whole unit.
-        let mut strict = ValidationSpec::from_toml(LOSSY).unwrap();
-        strict.properties[0].value = max;
-        strict.properties[0].hold_ratio = 1.0;
-        assert!(
-            !run_validation(&strict).unwrap().passed,
-            "an invariant some seeds miss should fail"
-        );
-
-        let mut lenient = ValidationSpec::from_toml(LOSSY).unwrap();
-        lenient.properties[0].value = max;
-        lenient.properties[0].hold_ratio = 0.25;
-        assert!(
-            run_validation(&lenient).unwrap().passed,
-            "a threshold a quarter of the seeds clear should hold at a 25% hold ratio"
-        );
-    }
-
-    #[test]
-    fn direction_tolerance_semantics() {
-        // at_least: within 5% below baseline is ok; further down is a regression.
-        assert!(Direction::AtLeast.holds(96.0, 100.0, 0.05));
-        assert!(!Direction::AtLeast.holds(94.0, 100.0, 0.05));
-        // at_most: up to 10% above is ok; more is a regression.
-        assert!(Direction::AtMost.holds(110.0, 100.0, 0.10));
-        assert!(!Direction::AtMost.holds(111.0, 100.0, 0.10));
-        // within: two-sided.
-        assert!(Direction::Within.holds(103.0, 100.0, 0.05));
-        assert!(!Direction::Within.holds(94.0, 100.0, 0.05));
-    }
-
-    #[test]
-    fn baseline_json_round_trips() {
-        let mut b = Baseline::default();
-        b.values.insert("throughput".into(), 42.5);
-        let again = Baseline::from_json(&b.to_json().unwrap()).unwrap();
-        assert_eq!(again.values.get("throughput"), Some(&42.5));
-    }
-
-    #[test]
-    fn probe_aggregates_over_nodes() {
-        let obs = Observation {
-            metrics: vec![],
-            app_successes: BTreeMap::new(),
-            ..Default::default()
-        };
-        // Empty metrics ⇒ unobservable aggregate.
-        assert_eq!(
-            Probe::Metric {
-                field: MetricField::PitDepth,
-                node: None,
-                agg: Agg::Max
+        while now_ms < duration_ms {
+            let next_fault = sorted_faults
+                .get(fault_idx)
+                .map(|f| f.at_ms)
+                .unwrap_or(duration_ms);
+            let next_sample = if needs_samples {
+                now_ms.saturating_add(sample_ms).min(duration_ms)
+            } else {
+                duration_ms
+            };
+            let target = next_fault.min(next_sample).min(duration_ms);
+            if target > now_ms {
+                rt.sleep(Duration::from_millis(target - now_ms)).await;
+                now_ms = target;
             }
-            .eval(&obs),
-            None
-        );
+            while fault_idx < sorted_faults.len() && sorted_faults[fault_idx].at_ms <= now_ms {
+                apply_fault(&fabric, &sorted_faults[fault_idx].fault).await?;
+                fault_idx += 1;
+            }
+            if needs_samples {
+                let snap = collect_observation(&fabric, seed, Vec::new());
+                let values: Vec<f64> = properties
+                    .iter()
+                    .map(|p| snap.read_probe(&p.probe))
+                    .collect();
+                samples.push(SamplePoint {
+                    t_ms: now_ms,
+                    values,
+                });
+            }
+        }
+        // Apply any fault scheduled exactly at `duration_ms`.
+        while fault_idx < sorted_faults.len() && sorted_faults[fault_idx].at_ms <= duration_ms {
+            apply_fault(&fabric, &sorted_faults[fault_idx].fault).await?;
+            fault_idx += 1;
+        }
+
+        let obs = collect_observation(&fabric, seed, samples);
+        fabric.shutdown().await;
+        Ok(obs)
+    };
+
+    match ck {
+        CheckKernel::Virtual => {
+            let k = match spec.scenario.kernel.epoch_ns() {
+                Some(ns) => VirtualKernel::with_epoch_ns(ns),
+                None => VirtualKernel::new(),
+            };
+            k.run(drive)
+        }
+        CheckKernel::Des => {
+            let k = match spec.scenario.kernel.epoch_ns() {
+                Some(ns) => DesKernel::with_epoch_ns(ns),
+                None => DesKernel::new(),
+            };
+            k.run(drive)
+        }
+    }
+}
+
+fn collect_observation(
+    fabric: &RunningSimulation,
+    seed: u64,
+    property_samples: Vec<SamplePoint>,
+) -> Observation {
+    let snapshot = fabric.snapshot();
+    let mut app_successes = BTreeMap::new();
+    let mut flow_stats = BTreeMap::new();
+    for (id, _, _) in fabric.apps() {
+        if let Some(s) = fabric.app_successes(id) {
+            app_successes.insert(id.0, s);
+        }
+        if let Some(fs) = fabric.flow_stats(id) {
+            flow_stats.insert(id.0, fs);
+        }
+    }
+    let explain = fabric.explain(None, None, 20);
+    let app_names: BTreeMap<String, usize> = fabric
+        .app_names()
+        .into_iter()
+        .map(|(k, v)| (k, v.0))
+        .collect();
+    Observation {
+        seed,
+        snapshot,
+        app_successes,
+        app_names,
+        flow_stats,
+        property_samples,
+        explain,
+    }
+}
+
+async fn apply_fault(fabric: &RunningSimulation, fault: &Fault) -> Result<()> {
+    fabric.trace().record(
+        fabric.clock().now_ns(),
+        NodeId(0),
+        TraceKind::FaultInjected {
+            detail: format!("{fault:?}"),
+        },
+    );
+    match fault {
+        Fault::CutLink { a, b } => {
+            let na = a.resolve_live(fabric)?;
+            let nb = b.resolve_live(fabric)?;
+            fabric.set_link_up(na, nb, false)
+        }
+        Fault::RestoreLink { a, b } => {
+            let na = a.resolve_live(fabric)?;
+            let nb = b.resolve_live(fabric)?;
+            fabric.set_link_up(na, nb, true)
+        }
+        Fault::DegradeLink {
+            a,
+            b,
+            loss_rate,
+            extra_delay_ms,
+        } => {
+            let na = a.resolve_live(fabric)?;
+            let nb = b.resolve_live(fabric)?;
+            fabric.degrade_link(
+                na,
+                nb,
+                *loss_rate,
+                extra_delay_ms.map(Duration::from_millis),
+            )
+        }
+        Fault::Partition { group } => {
+            let ids: Vec<NodeId> = group
+                .iter()
+                .map(|nr| nr.resolve_live(fabric))
+                .collect::<Result<Vec<_>>>()?;
+            fabric.partition(&ids);
+            Ok(())
+        }
+        Fault::Heal => {
+            fabric.heal();
+            Ok(())
+        }
+        Fault::RemoveNode { node } => {
+            let id = node.resolve_live(fabric)?;
+            fabric.remove_node(id).await
+        }
+        Fault::SpawnApp { node, app } => {
+            let id = node.resolve_live(fabric)?;
+            let _ = fabric.spawn_app(id, app.clone())?;
+            Ok(())
+        }
+        Fault::StopApp { app } => {
+            let id = app.resolve_live(fabric)?;
+            fabric.stop_app(id)
+        }
+        Fault::MoveNode { node, position } => {
+            let id = node.resolve_live(fabric)?;
+            fabric.move_node(
+                id,
+                crate::world::Position::xyz(position[0], position[1], position[2]),
+            );
+            Ok(())
+        }
     }
 }

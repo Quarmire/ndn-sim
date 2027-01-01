@@ -15,14 +15,12 @@ use ndn_app::EngineAppExt;
 use ndn_engine::builder::EngineConfig;
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, name};
-use ndn_sim::{
-    LinkConfig, MetricsLog, MetricsSample, SimKernel, Simulation, VirtualKernel, compare_metrics,
-};
+use ndn_sim::trace::{FabricSnapshot, TraceEvent, diff_traces};
+use ndn_sim::{LinkConfig, SimKernel, Simulation, VirtualKernel};
 use tokio_util::sync::CancellationToken;
 
-/// Full observable output of one run: the metric series + the ordered tracer event timeline
-/// (node, kind, virtual timestamp).
-type RunTrace = (Vec<MetricsSample>, Vec<(usize, String, u64)>);
+/// Full observable output of one run: the fabric snapshot + the ordered unified trace timeline.
+type RunTrace = (FabricSnapshot, Vec<TraceEvent>);
 
 /// A 3-node line A—B—C: A and C both fetch /svc from B concurrently (same instant), while a
 /// 1 s gauge emitter samples for 4 virtual seconds. Real signed Data, real verification.
@@ -55,9 +53,7 @@ async fn scenario(kernel: Arc<dyn SimKernel>) -> RunTrace {
             .await;
     });
 
-    let log = MetricsLog::new();
-    let cancel = CancellationToken::new();
-    fabric.spawn_gauge_emitter(Duration::from_secs(1), Arc::clone(&log), cancel.clone());
+    let _ = Duration::from_secs(1);
 
     // A and C fetch the same name at the same virtual instant — concurrent arrivals at B.
     let mut ca = fabric
@@ -76,18 +72,11 @@ async fn scenario(kernel: Arc<dyn SimKernel>) -> RunTrace {
     rc.unwrap();
 
     tokio::time::sleep(Duration::from_millis(4500)).await;
-    cancel.cancel();
 
-    let mut events: Vec<(usize, String, u64)> = fabric
-        .tracer()
-        .events()
-        .iter()
-        .map(|e| (e.node, e.kind.to_string(), e.timestamp_us))
-        .collect();
-    events.sort();
-    let samples = log.samples();
+    let snap = fabric.snapshot();
+    let events = fabric.trace().snapshot();
     fabric.shutdown().await;
-    (samples, events)
+    (snap, events)
 }
 
 #[test]
@@ -95,22 +84,25 @@ fn scenario_replays_byte_identical_under_virtual_time() {
     let first = VirtualKernel::new().run(scenario);
     let second = VirtualKernel::new().run(scenario);
 
-    // Metric series identical (the determinism oracle)…
-    let diff = compare_metrics(&first.0, &second.0);
+    // Unified trace timeline identical (catches same-instant ordering drift).
+    let diff = diff_traces(&first.1, &second.1);
     assert!(
         diff.identical,
-        "metric series diverged: {:?}",
-        diff.divergences
+        "trace timeline diverged at {:?}: {:?} vs {:?}",
+        diff.first_divergence_index, diff.event_a, diff.event_b
     );
 
-    // …and the ordered tracer timeline identical (catches same-instant ordering drift that a
-    // metrics-only compare would miss).
+    // Fabric metrics snapshot identical.
     assert_eq!(
-        first.1, second.1,
-        "tracer event timeline diverged across runs"
+        serde_json::to_string(&first.0).unwrap(),
+        serde_json::to_string(&second.0).unwrap(),
+        "fabric snapshot diverged across runs"
     );
 
     // Sanity: the run actually did something (not vacuously identical).
-    assert!(!first.0.is_empty(), "gauge emitter produced samples");
-    assert!(first.0.iter().any(|s| s.in_interests > 0), "traffic flowed");
+    assert!(!first.1.is_empty(), "trace recorded events");
+    assert!(
+        first.0.nodes.iter().any(|n| n.interests_in > 0),
+        "traffic flowed"
+    );
 }

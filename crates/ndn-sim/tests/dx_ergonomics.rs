@@ -43,7 +43,7 @@ async fn explain_route_flags_the_silent_multi_app_face_trap() {
         app_faces, 2,
         "both producers registered a local app face: {ex:?}"
     );
-    assert_eq!(ex.strategy, "best-route");
+    assert_eq!(ex.strategy, "auto");
     assert!(
         ex.warning.is_some(),
         "the silent best-route trap is flagged: {ex:?}"

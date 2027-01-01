@@ -809,3 +809,316 @@ network = "/net"
     .unwrap();
     assert!(matches!(sc_nlsr.routing, Some(RoutingSpec::Nlsr { .. })));
 }
+
+// ---------------------------------------------------------------------------
+// 7. AutoStrategy end-to-end validation (zero manual strategy config!)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auto_strategy_sync_crosses_unconfigured_transit_hub() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("a", EngineConfig::default());
+        let hub = sim.add_named_node("hub", EngineConfig::default());
+        let b = sim.add_named_node("b", EngineConfig::default());
+        let c = sim.add_named_node("c", EngineConfig::default());
+
+        sim.link(a, hub, delay_link(2));
+        sim.link(hub, b, delay_link(2));
+        sim.link(hub, c, delay_link(2));
+
+        // Zero `add_strategy` calls anywhere: default AutoStrategy must fan out
+        // `/alice/32=sync` to BOTH b and c, while keeping `/alice/32=data` unicast.
+        sim.add_route(a, "/alice", hub);
+        sim.add_route_with_cost(hub, "/alice", b, 5);
+        sim.add_route_with_cost(hub, "/alice", c, 50);
+
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/alice".into(),
+                content: Some("from-b".into()),
+                freshness_ms: Some(0),
+            },
+        );
+        sim.add_app(
+            c,
+            AppSpec::Producer {
+                prefix: "/alice".into(),
+                content: Some("from-c".into()),
+                freshness_ms: Some(0),
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        let rx_interest = |node: ndn_sim::NodeId, target: &str| {
+            fabric.trace().snapshot().iter().any(|ev| {
+                matches!(
+                    &ev.kind,
+                    TraceKind::PacketRx {
+                        packet: ndn_sim::trace::PacketKind::Interest,
+                        name,
+                        ..
+                    } if ev.node == node && name == target
+                )
+            })
+        };
+
+        // 1. Sync Interest crosses unconfigured hub and reaches BOTH b and c.
+        let sync_name = Name::from_str("/alice/32=sync/v=1").unwrap().to_string();
+        let _ = fetch_one(&fabric, a, "/alice/32=sync/v=1", Duration::from_secs(1))
+            .await
+            .unwrap();
+        rt.sleep(Duration::from_millis(20)).await;
+        assert!(
+            rx_interest(b, &sync_name),
+            "b missing {sync_name}; trace={:?}",
+            fabric.trace().snapshot()
+        );
+        assert!(
+            rx_interest(c, &sync_name),
+            "unconfigured transit hub must auto-multicast 32=sync to all nexthops; trace={:?}",
+            fabric.trace().snapshot()
+        );
+
+        // 2. Ordinary data Interest stays unicast -> only cheaper b sees it.
+        let data_name = Name::from_str("/alice/32=data/item1").unwrap().to_string();
+        let _ = fetch_one(&fabric, a, "/alice/32=data/item1", Duration::from_secs(1))
+            .await
+            .unwrap();
+        rt.sleep(Duration::from_millis(20)).await;
+        assert!(rx_interest(b, &data_name));
+        assert!(
+            !rx_interest(c, &data_name),
+            "ordinary data Interest must stay unicast on cheaper nexthop"
+        );
+
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn auto_strategy_fanout_route_flag_multicasts_custom_prefix() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_named_node("a", EngineConfig::default());
+        let hub = sim.add_named_node("hub", EngineConfig::default());
+        let b = sim.add_named_node("b", EngineConfig::default());
+        let c = sim.add_named_node("c", EngineConfig::default());
+
+        sim.link(a, hub, delay_link(2));
+        sim.link(hub, b, delay_link(2));
+        sim.link(hub, c, delay_link(2));
+
+        sim.add_route(a, "/chat", hub);
+        sim.add_route_with_cost(hub, "/chat", b, 5);
+        sim.add_route_with_cost(hub, "/chat", c, 50);
+
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/chat".into(),
+                content: Some("b".into()),
+                freshness_ms: Some(0),
+            },
+        );
+        sim.add_app(
+            c,
+            AppSpec::Producer {
+                prefix: "/chat".into(),
+                content: Some("c".into()),
+                freshness_ms: Some(0),
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        // Mark `/chat` as fan-out directly via FIB (no StrategyTable edit, no 32=sync keyword).
+        fabric
+            .engine_of(hub)
+            .unwrap()
+            .fib()
+            .set_fanout(&Name::from_str("/chat").unwrap(), true);
+
+        let _ = fetch_one(&fabric, a, "/chat/room1/hello", Duration::from_secs(1))
+            .await
+            .unwrap();
+        rt.sleep(Duration::from_millis(20)).await;
+        let rx_interest = |node: ndn_sim::NodeId, target: &str| {
+            fabric.trace().snapshot().iter().any(|ev| {
+                matches!(
+                    &ev.kind,
+                    TraceKind::PacketRx {
+                        packet: ndn_sim::trace::PacketKind::Interest,
+                        name,
+                        ..
+                    } if ev.node == node && name == target
+                )
+            })
+        };
+        assert!(rx_interest(b, "/chat/room1/hello"));
+        assert!(
+            rx_interest(c, "/chat/room1/hello"),
+            "FIB fanout flag must auto-multicast custom prefix without StrategyTable edits"
+        );
+
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn auto_strategy_single_radio_adhoc_relay_works_without_broadcast_config() {
+    VirtualKernel::new().run(|kernel| async move {
+        let mut sim = Simulation::new().kernel(kernel);
+        let src = sim.add_named_node("src", EngineConfig::default());
+        let relay = sim.add_named_node("relay", EngineConfig::default());
+        let dst = sim.add_named_node("dst", EngineConfig::default());
+
+        // Single shared ad-hoc radio: src <-> relay <-> dst (src and dst out of direct range).
+        sim.add_radio_medium(
+            "mesh",
+            Arc::new(RangeThreshold {
+                range_m: 120.0,
+                tx_power_dbm: 0.0,
+            }),
+            None,
+            1,
+        );
+        sim.attach_radio(src, "mesh", Position::xyz(0.0, 0.0, 0.0));
+        sim.attach_radio(relay, "mesh", Position::xyz(100.0, 0.0, 0.0));
+        sim.attach_radio(dst, "mesh", Position::xyz(200.0, 0.0, 0.0));
+
+        // Zero `add_strategy(..., "broadcast")` calls: AutoStrategy must see
+        // `LinkType::AdHoc` on `relay` and automatically re-radiate out its radio face.
+        sim.add_radio_route_on(src, "mesh", "/mesh");
+        sim.add_radio_route_on(relay, "mesh", "/mesh");
+        sim.add_app(
+            dst,
+            AppSpec::Producer {
+                prefix: "/mesh".into(),
+                content: Some("radio-ok".into()),
+                freshness_ms: None,
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        let data = fetch_one(&fabric, src, "/mesh/sensor/1", Duration::from_secs(2))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "single-radio ad-hoc relay must forward without manual BroadcastStrategy: {e}; trace={:?}",
+                    fabric.trace().snapshot()
+                )
+            });
+        assert_eq!(data.content(), Some(&Bytes::from_static(b"radio-ok")));
+        fabric.shutdown().await;
+    });
+}
+
+#[test]
+fn auto_strategy_adapts_off_slow_link_and_recovers_after_idle_decay() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        let mut sim = Simulation::new().kernel(kernel);
+        let client = sim.add_named_node("client", EngineConfig::default());
+        let server = sim.add_named_node("server", EngineConfig::default());
+
+        // Two parallel links: cheaper primary (cost 10) vs dearer backup (cost 25).
+        // Zero manual strategy config!
+        let primary = sim.link_named(
+            "primary",
+            client,
+            server,
+            FaceProfile::internal().with_link(delay_link(5)),
+        );
+        let backup = sim.link_named(
+            "backup",
+            client,
+            server,
+            FaceProfile::internal().with_link(delay_link(5)),
+        );
+        sim.add_route_via_link_with_cost(client, "/notes", primary, 10);
+        sim.add_route_via_link_with_cost(client, "/notes", backup, 25);
+        sim.add_app(
+            server,
+            AppSpec::Producer {
+                prefix: "/notes".into(),
+                content: Some("ok".into()),
+                freshness_ms: Some(0),
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        let primary_face = fabric
+            .face_for_link(client, primary)
+            .expect("primary face on client");
+        let backup_face = fabric
+            .face_for_link(client, backup)
+            .expect("backup face on client");
+
+        // Degrade primary with +250 ms one-way (+500 ms RTT -> +50 cost pts -> 60 > 25).
+        fabric
+            .degrade_link_by_id(primary, None, Some(Duration::from_millis(250)))
+            .unwrap();
+
+        // 1. Cold start picks cheaper static cost (primary); Data populates RTT (~510 ms).
+        let _ = fetch_one(&fabric, client, "/notes/v=1", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let m = fabric
+            .engine_of(client)
+            .unwrap()
+            .measurements()
+            .get_lpm(&Arc::new(Name::from_str("/notes/v=2").unwrap()))
+            .expect("solicited Data must populate MeasurementsTable under FIB prefix");
+        assert!(
+            m.rtt_per_face.contains_key(&primary_face),
+            "primary RTT must be recorded"
+        );
+
+        // 2. Next segment automatically shifts to backup (score 25 < 60).
+        let trace_before = fabric.trace().len();
+        let _ = fetch_one(&fabric, client, "/notes/v=2", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let used_backup = fabric.trace().snapshot()[trace_before..].iter().any(|ev| {
+            matches!(
+                &ev.kind,
+                TraceKind::PacketTx { face, name, .. }
+                    if ev.node == client && *face == backup_face.0 && name == "/notes/v=2"
+            )
+        });
+        assert!(
+            used_backup,
+            "AutoStrategy must shift off degraded 500ms primary to healthy backup"
+        );
+
+        // 3. Heal primary and advance 65 s virtual time -> stale RTT penalty decays to 0 ->
+        //    primary automatically wins back traffic with zero probe packets.
+        fabric
+            .degrade_link_by_id(primary, None, Some(Duration::ZERO))
+            .unwrap();
+        rt.sleep(Duration::from_secs(65)).await;
+
+        let trace_after_heal = fabric.trace().len();
+        let _ = fetch_one(&fabric, client, "/notes/v=3", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let recovered_primary = fabric.trace().snapshot()[trace_after_heal..]
+            .iter()
+            .any(|ev| {
+                matches!(
+                    &ev.kind,
+                    TraceKind::PacketTx { face, name, .. }
+                        if ev.node == client && *face == primary_face.0 && name == "/notes/v=3"
+                )
+            });
+        assert!(
+            recovered_primary,
+            "healed primary link must recover automatically after idle RTT decay"
+        );
+
+        fabric.shutdown().await;
+    });
+}

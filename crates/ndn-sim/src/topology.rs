@@ -1327,8 +1327,11 @@ fn warn_multi_app_faces(
                 .strategy_table()
                 .lpm(&prefix)
                 .map(|s| short_strategy_name(s.name()))
-                .unwrap_or_else(|| "best-route".to_string());
-            if !strategy.contains("multicast") {
+                .unwrap_or_else(|| "auto".to_string());
+            let auto_fans_out = strategy == "auto"
+                && !prefix.is_empty()
+                && (fib_entry.fanout || ndn_strategy::is_sync_keyword_name(&prefix));
+            if !strategy.contains("multicast") && !auto_fans_out {
                 tracing::warn!(
                     node = node.0,
                     %prefix,
@@ -1369,6 +1372,7 @@ impl std::fmt::Debug for Clock {
 /// Typed forwarding strategy shorthand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Strategy {
+    Auto,
     BestRoute,
     Multicast,
 }
@@ -1376,6 +1380,7 @@ pub enum Strategy {
 impl Strategy {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Strategy::Auto => "auto",
             Strategy::BestRoute => "best-route",
             Strategy::Multicast => "multicast",
         }
@@ -2014,14 +2019,21 @@ impl RunningSimulation {
             .strategy_table()
             .lpm(name)
             .map(|s| short_strategy_name(s.name()))
-            .unwrap_or_else(|| "best-route".to_string());
+            .unwrap_or_else(|| "auto".to_string());
 
+        let matched_fanout = matched_prefix
+            .as_ref()
+            .and_then(|p| engine.fib().get(p))
+            .is_some_and(|e| e.fanout);
+        let auto_fans_out = strategy == "auto"
+            && matched_prefix.as_ref().is_some_and(|p| !p.is_empty())
+            && (matched_fanout || ndn_strategy::is_sync_keyword_name(name));
         let app_faces = nexthops.iter().filter(|n| n.kind == FaceKind::App).count();
         let warning = if matched_prefix.is_none() {
             Some(format!(
                 "no FIB route for {name} at {node} — Interests will drop (no-route)"
             ))
-        } else if app_faces >= 2 && !strategy.contains("multicast") {
+        } else if app_faces >= 2 && !strategy.contains("multicast") && !auto_fans_out {
             Some(format!(
                 "{app_faces} local app faces serve this prefix under '{strategy}' — the forwarder \
                  delivers each Interest to only ONE of them. Use the multicast strategy to fan to all."

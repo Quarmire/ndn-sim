@@ -15,7 +15,7 @@
 //!   monitor-wifi face would — so the cognitive/measured strategies above it behave the same.
 //!
 //! What's faithfully reused vs. the real stack: the MCS rate table, RSSI→MCS heuristic, and
-//! reliable-rate ceiling come straight from [`ndn_frame_io`]; the signal surface is the real
+//! reliable-rate ceiling come from [`crate::link_model`] (matching `ndn-frame-io`); the signal surface is the real
 //! [`ndn_signals_core::LinkSignals`]. What's *net-new* over the loopback bus: pairwise RSSI
 //! (range), per-frame loss, and adaptive MCS from heard signal.
 
@@ -23,17 +23,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ndn_frame_io::{MAX_RELIABLE_MCS, MONITOR_MTU, mcs_phy_rate_bps};
 use ndn_runtime::Runtime;
 use ndn_signals_core::{LinkSignals, SignalStore};
 use ndn_strategy::signals::SignalsTable;
 use ndn_transport::{FaceAddr, FaceError, FaceId, FaceKind, LinkType, Transport};
-use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::sync::mpsc;
 use tracing::trace;
 
 use crate::NodeId;
-use crate::link_model::LinkModel;
+use crate::link_model::{LinkModel, MAX_RELIABLE_MCS, MONITOR_MTU, mcs_phy_rate_bps};
 use crate::medium::{InterferenceModel, PropagationModel, TxContext};
 use crate::world::{Position, World};
 
@@ -73,7 +71,7 @@ pub struct RadioBus {
     /// Clock + executor seam for delayed delivery — so a radio fabric runs on any kernel
     /// (wall-clock, virtual, discrete-event), never `tokio::time` directly.
     runtime: Arc<dyn Runtime>,
-    rng: Mutex<StdRng>,
+    rng: Mutex<fastrand::Rng>,
     /// The world seed — mixed into the per-link erasure hash so each link's realization is fixed by its
     /// own (tx, rx, instant, frame#) identity, independent of global draw order (see `erasure_roll`).
     seed: u64,
@@ -220,7 +218,7 @@ impl RadioBus {
             epoch_ns,
             tx_power_dbm: 20.0,
             runtime,
-            rng: Mutex::new(StdRng::seed_from_u64(seed)),
+            rng: Mutex::new(fastrand::Rng::with_seed(seed)),
             seed,
             tx_seq: Mutex::new(HashMap::new()),
             receivers: Mutex::new(HashMap::new()),
@@ -364,7 +362,7 @@ impl RadioBus {
     /// (capped at 1023, CWmax) — the exponential backoff that spreads simultaneous deferrers so one wins.
     pub fn csma_backoff_ns(&self, attempt: u32) -> u64 {
         let cw = (15u64 << attempt.min(6)).min(1023);
-        let slots = (self.rng.lock().unwrap().random::<f64>() * (cw + 1) as f64) as u64;
+        let slots = (self.rng.lock().unwrap().f64() * (cw + 1) as f64) as u64;
         slots.min(cw) * 9_000
     }
 

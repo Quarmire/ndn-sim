@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_packet::lp::{LpHeaders, LpPacket, encode_lp_with_headers, is_lp_packet};
+use ndn_packet::{Data, Interest, Name};
 use ndn_runtime::{Instant, Runtime};
 use ndn_transport::face::ScopePolicy;
 use ndn_transport::{
@@ -23,7 +24,6 @@ use ndn_transport::{
     Transport,
 };
 use parking_lot::Mutex;
-use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::trace;
 
@@ -83,37 +83,71 @@ struct FaceTrace {
     link_id: Option<usize>,
 }
 
-/// Which wire frames a [`HoldRule`] arms on, by network-packet type. On an NDNLPv2 link (every
-/// UDP/Ethernet-kind face) the packet rides inside an `LpPacket`, so the matcher looks through
-/// the LP header at the first fragment's network packet; Acks-only frames, Nacks and non-first
-/// fragments match only [`Any`](Self::Any).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Custom wire-frame predicate used by [`FrameMatcher::Predicate`].
+pub type FramePredicate = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Which wire frames a [`HoldRule`] arms on, by network-packet type, name prefix, or custom
+/// predicate. On an NDNLPv2 link (every UDP/Ethernet-kind face) the packet rides inside an
+/// `LpPacket`, so type and prefix matchers look through the LP header at the first fragment's
+/// network packet; Acks-only frames, Nacks and non-first fragments match only [`Any`](Self::Any)
+/// or [`Predicate`](Self::Predicate).
+#[derive(Clone)]
 pub enum FrameMatcher {
-    /// Every frame.
+    /// Every wire frame.
     Any,
-    /// Interest packets (outer TLV type `0x05`).
+    /// Any Interest packet (outer TLV type `0x05`).
     Interest,
-    /// Data packets (outer TLV type `0x06`).
+    /// Any Data packet (outer TLV type `0x06`).
     Data,
+    /// Interest packets whose name starts with this prefix (unwraps NDNLPv2 automatically).
+    InterestPrefix(Name),
+    /// Data packets whose name starts with this prefix (unwraps NDNLPv2 automatically).
+    DataPrefix(Name),
+    /// Arbitrary predicate evaluated against the raw wire frame bytes.
+    Predicate(FramePredicate),
+}
+
+impl std::fmt::Debug for FrameMatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any => f.write_str("Any"),
+            Self::Interest => f.write_str("Interest"),
+            Self::Data => f.write_str("Data"),
+            Self::InterestPrefix(p) => f.debug_tuple("InterestPrefix").field(p).finish(),
+            Self::DataPrefix(p) => f.debug_tuple("DataPrefix").field(p).finish(),
+            Self::Predicate(_) => f.write_str("Predicate(..)"),
+        }
+    }
 }
 
 impl FrameMatcher {
-    fn matches(&self, pkt: &[u8]) -> bool {
-        let outer = match self {
-            Self::Any => return true,
-            Self::Interest => 0x05,
-            Self::Data => 0x06,
-        };
+    fn unwrap_network(pkt: &[u8]) -> Option<Bytes> {
         if !ndn_packet::lp::is_lp_packet(pkt) {
-            return pkt.first() == Some(&outer);
+            return Some(Bytes::copy_from_slice(pkt));
         }
         // Only consulted while a hold rule is armed, so the decode copy is off the hot path.
-        let Ok(lp) = ndn_packet::lp::LpPacket::decode(Bytes::copy_from_slice(pkt)) else {
-            return false;
-        };
-        lp.nack.is_none()
-            && lp.frag_index.unwrap_or(0) == 0
-            && lp.fragment.as_ref().and_then(|f| f.first()) == Some(&outer)
+        let lp = ndn_packet::lp::LpPacket::decode(Bytes::copy_from_slice(pkt)).ok()?;
+        if lp.nack.is_some() || lp.frag_index.unwrap_or(0) != 0 {
+            return None;
+        }
+        lp.fragment
+    }
+
+    pub(crate) fn matches(&self, pkt: &[u8]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Predicate(pred) => pred(pkt),
+            Self::Interest => Self::unwrap_network(pkt).is_some_and(|b| b.first() == Some(&0x05)),
+            Self::Data => Self::unwrap_network(pkt).is_some_and(|b| b.first() == Some(&0x06)),
+            Self::InterestPrefix(prefix) => Self::unwrap_network(pkt)
+                .filter(|b| b.first() == Some(&0x05))
+                .and_then(|b| Interest::decode(b).ok())
+                .is_some_and(|i| i.name.has_prefix(prefix)),
+            Self::DataPrefix(prefix) => Self::unwrap_network(pkt)
+                .filter(|b| b.first() == Some(&0x06))
+                .and_then(|b| Data::decode(b).ok())
+                .is_some_and(|d| d.name.has_prefix(prefix)),
+        }
     }
 }
 
@@ -131,6 +165,12 @@ impl FrameMatcher {
 /// On a datagram face (`reliable: false`, e.g. the default UDP link) a held frame is overtaken
 /// by later traffic — a true reorder. On a reliable (TCP-like) face in-order delivery is
 /// preserved, so the hold becomes a head-of-line stall instead; both are faithful.
+///
+/// **Note on `FaceProfile::udp()` (`lp_reliability: true`):** NDNLPv2 link-layer reliability
+/// retransmits an unacknowledged Interest after ~200 ms as a second matching wire frame
+/// (frame #1). Holding only `count = 1` via [`HoldRule::nth`] stalls the initial attempt while
+/// the LP retry passes through cleanly; use [`HoldRule::all`] when you want to stall *every*
+/// matching frame (including LP retransmissions) until the hold is cleared.
 #[derive(Debug, Clone)]
 pub struct HoldRule {
     /// Which frames arm the rule.
@@ -145,11 +185,25 @@ pub struct HoldRule {
 
 impl HoldRule {
     /// Hold the `n`-th (0-based) matching frame, once.
+    ///
+    /// On `FaceProfile::udp()` links with `lp_reliability: true`, NDNLPv2 retransmissions count
+    /// as subsequent matching frames and will bypass `count = 1`. Use [`Self::all`] to stall all
+    /// matching frames (including retries) until cleared.
     pub fn nth(matcher: FrameMatcher, n: u64, delay: Duration) -> Self {
         Self {
             matcher,
             skip: n,
             count: 1,
+            delay,
+        }
+    }
+
+    /// Hold *every* matching frame (including NDNLPv2 retransmissions) by `delay` until cleared.
+    pub fn all(matcher: FrameMatcher, delay: Duration) -> Self {
+        Self {
+            matcher,
+            skip: 0,
+            count: u64::MAX,
             delay,
         }
     }
@@ -353,8 +407,8 @@ pub struct SimFace {
     /// The clock + executor seam: delivery delay + task spawn ride this, so the face runs on any
     /// kernel — wall-clock, virtual, or the discrete-event executor (never `tokio::time` directly).
     runtime: Arc<dyn Runtime>,
-    /// **Seeded** PRNG for loss/jitter rolls — reproducible (never `thread_rng`).
-    rng: Mutex<StdRng>,
+    /// **Seeded** PRNG for loss/jitter rolls — reproducible (never thread-local RNG).
+    rng: Mutex<fastrand::Rng>,
     /// Live fault knobs (down / loss-override / extra-delay), shared with the fabric.
     state: Arc<LinkState>,
     /// Optional name-aware per-prefix accounting: when set, this face classifies
@@ -406,7 +460,7 @@ impl SimFace {
             next_tx_ready: Mutex::new(now),
             last_delivery: Mutex::new(now),
             runtime,
-            rng: Mutex::new(StdRng::seed_from_u64(face_seed)),
+            rng: Mutex::new(fastrand::Rng::with_seed(face_seed)),
             state: LinkState::new(),
             prefix_tap: None,
             trace: None,
@@ -617,7 +671,7 @@ impl SimFace {
         if max.is_zero() {
             return Duration::ZERO;
         }
-        let nanos = self.rng.lock().random_range(0..=max.as_nanos() as u64);
+        let nanos = self.rng.lock().u64(0..=max.as_nanos() as u64);
         Duration::from_nanos(nanos)
     }
 
@@ -674,10 +728,10 @@ impl SimFace {
             let survive = (1.0 - loss_rate).max(0.0);
             let mut rng = self.rng.lock();
             let lost = match self.loss_frame_bytes {
-                None => (0..frames).any(|_| rng.random::<f64>() < loss_rate),
+                None => (0..frames).any(|_| rng.f64() < loss_rate),
                 Some(n) => self
                     .frame_bytes(pkt.len())
-                    .any(|bytes| rng.random::<f64>() < 1.0 - survive.powf(bytes as f64 / n as f64)),
+                    .any(|bytes| rng.f64() < 1.0 - survive.powf(bytes as f64 / n as f64)),
             };
             drop(rng);
             if lost {

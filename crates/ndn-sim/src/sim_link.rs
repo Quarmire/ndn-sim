@@ -242,6 +242,10 @@ impl FaceProfile {
             )
         }
     }
+    /// Wi-Fi UDP peer link shortcut: `FaceProfile::udp().with_link(LinkConfig::wifi())`.
+    pub fn wifi() -> Self {
+        Self::udp().with_link(LinkConfig::wifi())
+    }
     /// TCP: ordered, reliable stream (no loss, head-of-line ordering).
     pub fn tcp() -> Self {
         Self::typed(

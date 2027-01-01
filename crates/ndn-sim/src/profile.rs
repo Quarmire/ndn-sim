@@ -8,9 +8,11 @@
 
 use std::sync::Arc;
 
-use ndn_engine::builder::EngineConfig;
+use ndn_engine::ForwarderEngine;
+use ndn_engine::builder::{EngineBuilder, EngineConfig};
 use ndn_security::{SecurityManager, SecurityProfile, Validator};
 use ndn_transport::FaceFactory;
+use tokio_util::sync::CancellationToken;
 
 use crate::clock_skew::ClockSkew;
 
@@ -46,6 +48,14 @@ pub struct NodeProfile {
     pub validator: Option<Arc<Validator>>,
     /// Optional explicit security manager attached to the engine.
     pub security_manager: Option<Arc<SecurityManager>>,
+    /// Optional callback to customize the node's [`EngineBuilder`] right before `build()`
+    /// (for attaching application-level security, replay guards, suspect marks, cert fetchers,
+    /// or custom strategies while keeping `Simulation`'s runtime, `TraceLog`, links, and faults).
+    pub builder_hook: Option<Box<dyn FnOnce(EngineBuilder) -> EngineBuilder + Send>>,
+    /// Optional pre-built external [`ForwarderEngine`] + its [`CancellationToken`] (e.g. built by
+    /// `ndn-agent` / `ndn-data-service` over the simulation's kernel runtime) to attach directly
+    /// into `Simulation`'s links, radio media, `partition()`, `hold_link()`, and `TraceLog`.
+    pub external: Option<(ForwarderEngine, CancellationToken)>,
 }
 
 impl NodeProfile {
@@ -61,7 +71,22 @@ impl NodeProfile {
             congestion_feedback: false,
             validator: None,
             security_manager: None,
+            builder_hook: None,
+            external: None,
         }
+    }
+
+    /// Wrap an already-built external [`ForwarderEngine`] (e.g., created by `ndn-agent` or
+    /// `ndn-data-service` on the same kernel runtime) so it participates in `Simulation` links,
+    /// radio buses, faults (`partition`, `hold_link`), and `TraceLog`.
+    pub fn external(
+        label: impl Into<String>,
+        engine: ForwarderEngine,
+        cancel: CancellationToken,
+    ) -> Self {
+        let mut p = Self::new(label);
+        p.external = Some((engine, cancel));
+        p
     }
 
     /// Override the engine config.
@@ -104,6 +129,16 @@ impl NodeProfile {
     /// Attach a [`SecurityManager`] directly to the node's engine.
     pub fn with_security_manager(mut self, mgr: Arc<SecurityManager>) -> Self {
         self.security_manager = Some(mgr);
+        self
+    }
+
+    /// Customize the node's [`EngineBuilder`] right before `build()` (keeps `Simulation`'s
+    /// kernel runtime, `TraceLog` observers, discovery hub, and links wired automatically).
+    pub fn with_builder_hook(
+        mut self,
+        hook: impl FnOnce(EngineBuilder) -> EngineBuilder + Send + 'static,
+    ) -> Self {
+        self.builder_hook = Some(Box::new(hook));
         self
     }
 }

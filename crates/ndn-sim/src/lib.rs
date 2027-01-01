@@ -58,11 +58,13 @@ pub use medium::{
 pub use netstat::{PrefixCounters, PrefixSample, PrefixStats};
 pub use profile::NodeProfile;
 pub use radio::{RadioBus, RadioMcs, RadioRx, SimRadioFace};
-pub use roles::{
-    AdvertiseSpec, MountedService, OverlayNode, RoutingMesh, RoutingSpec, TrustDomain, TrustSpec,
-    enable_dv_mesh, enable_nlsr_mesh, mount_quic_overlay_node, mount_repo, mount_svs_publisher,
-    mount_svs_subscriber,
-};
+pub use roles::{AdvertiseSpec, RoutingMesh, RoutingSpec, TrustDomain, TrustSpec};
+#[cfg(feature = "repo")]
+pub use roles::{MountedService, mount_repo, mount_svs_publisher, mount_svs_subscriber};
+#[cfg(feature = "quic-overlay")]
+pub use roles::{OverlayNode, mount_quic_overlay_node};
+#[cfg(feature = "routing")]
+pub use roles::{enable_dv_mesh, enable_nlsr_mesh};
 pub use scenario::{
     AppRef, BridgeSpec, ChannelSpec, EngineSpec, EnvSpec, InterferenceSpec, KernelSpec,
     NamedMediumSpec, NodeAppSpec, NodeRef, NodeSpec, ObstacleSpec, PeerLinkSpec, PropSpec,

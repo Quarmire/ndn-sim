@@ -8,57 +8,62 @@ description = "Deterministic in-process NDN network simulator for experimentatio
 # Link every tests/*.rs file into a single `suite` binary.
 autotests = false
 
-[dependencies]
-ndn-packet       = { workspace = true, features = ["std"] }
-ndn-transport    = { workspace = true }
-ndn-runtime      = { workspace = true }
-ndn-frame-io     = { workspace = true }
-ndn-signals-core = { workspace = true }
-ndn-faults       = { workspace = true }
-ndn-store        = { workspace = true }
-ndn-strategy     = { workspace = true }
-ndn-mgmt         = { workspace = true }
-ndn-mgmt-wire    = { workspace = true }
-ndn-engine       = { workspace = true }
-ndn-config       = { workspace = true }
-ndn-face         = { workspace = true }
-ndn-face-local   = { workspace = true }
-ndn-face-quic    = { workspace = true }
-ndn-discovery-core = { workspace = true }
-ndn-app          = { workspace = true }
-ndn-security     = { workspace = true }
-ndn-cert         = { workspace = true }
-ndn-signer       = { workspace = true }
-ndn-routing      = { workspace = true }
-ndn-link         = { workspace = true }
-ndn-sync         = { workspace = true }
-ndn-repo         = { workspace = true }
-ndn-heap         = { workspace = true }
-ndn-channel      = { workspace = true }
+[features]
+default = ["roles"]
+roles = ["routing", "repo", "quic-overlay"]
+routing = ["dep:ndn-routing"]
+repo = ["dep:ndn-repo", "dep:ndn-sync"]
+quic-overlay = ["dep:ndn-link", "dep:ndn-face-quic"]
 
-serde      = { workspace = true }
-serde_json = { workspace = true }
-toml       = { workspace = true }
-tokio      = { workspace = true, features = ["sync", "time", "rt", "macros", "net", "test-util"] }
-tokio-util = { workspace = true }
-bytes      = { workspace = true, features = ["std"] }
-futures    = { workspace = true }
+[dependencies]
+ndn-packet         = { workspace = true, features = ["std"] }
+ndn-transport      = { workspace = true }
+ndn-runtime        = { workspace = true }
+ndn-signals-core   = { workspace = true }
+ndn-faults         = { workspace = true }
+ndn-store          = { workspace = true }
+ndn-strategy       = { workspace = true }
+ndn-mgmt           = { workspace = true }
+ndn-engine         = { workspace = true }
+ndn-config         = { workspace = true }
+ndn-face           = { workspace = true }
+ndn-face-local     = { workspace = true }
+ndn-discovery-core = { workspace = true }
+ndn-app            = { workspace = true }
+ndn-security       = { workspace = true }
+
+# Optional heavy real-stack roles (enabled by default; disable with `default-features = false`
+# for a lean core depending only on `ndn-rs` crates — still includes Simulation, SimFace,
+# FaceProfile, HoldRule, Faults, TraceLog, World, RadioBus, SimRadioFace, and TrustDomain).
+ndn-routing    = { workspace = true, optional = true }
+ndn-repo       = { workspace = true, optional = true }
+ndn-sync       = { workspace = true, optional = true }
+ndn-link       = { workspace = true, optional = true }
+ndn-face-quic  = { workspace = true, optional = true }
+
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+toml        = { workspace = true }
+tokio       = { workspace = true, features = ["sync", "time", "rt", "macros", "net", "test-util"] }
+tokio-util  = { workspace = true }
+bytes       = { workspace = true, features = ["std"] }
+futures     = { workspace = true }
 async-trait = { workspace = true }
-tracing    = { workspace = true }
-anyhow     = { workspace = true }
+tracing     = { workspace = true }
+anyhow      = { workspace = true }
 parking_lot = "0.12"
-rand       = "0.9"
-tempfile   = "3"
+fastrand    = "2"
+tempfile    = "3"
 
 [dev-dependencies]
 tokio              = { workspace = true, features = ["full"] }
+ndn-mgmt-wire      = { workspace = true }
 ndn-time           = { workspace = true }
 ndn-time-sources   = { workspace = true }
 ndn-timekeeper     = { workspace = true }
 ndn-strategy-reach = { workspace = true }
 ndn-coding         = { workspace = true }
 ndn-pipes          = { workspace = true }
-fastrand           = "2"
 
 [[test]]
 name = "suite"

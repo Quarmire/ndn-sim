@@ -20,6 +20,7 @@ use ndn_engine::engine::ShutdownHandle;
 use ndn_packet::Name;
 use ndn_transport::FaceId;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::app::{AppHandle, AppId, AppSpec};
@@ -429,6 +430,35 @@ impl Simulation {
         id
     }
 
+    /// Add a forwarding node whose [`EngineBuilder`] is customized by `customize` right before
+    /// `build()` (e.g., to install `ndn-agent` security, suspect marks, replay guards, or custom
+    /// validators while keeping `Simulation`'s `VirtualKernel` clock, `TraceLog`, links, and
+    /// fault hooks).
+    pub fn add_node_with_builder(
+        &mut self,
+        label: impl Into<String>,
+        config: EngineConfig,
+        customize: impl FnOnce(EngineBuilder) -> EngineBuilder + Send + 'static,
+    ) -> NodeId {
+        self.add_node_profile(
+            NodeProfile::new(label)
+                .with_config(config)
+                .with_builder_hook(customize),
+        )
+    }
+
+    /// Attach an already-built external [`ForwarderEngine`] (for instance created by
+    /// `ndn-agent`'s `Person` / `NdnNode` on the simulation's kernel runtime) into this
+    /// simulation's links, radio media, `partition()`, `hold_link()`, and `TraceLog`.
+    pub fn add_external_engine(
+        &mut self,
+        label: impl Into<String>,
+        engine: ForwarderEngine,
+        cancel: CancellationToken,
+    ) -> NodeId {
+        self.add_node_profile(NodeProfile::external(label, engine, cancel))
+    }
+
     /// Give `node` a wall clock skew (adjustable live via [`RunningSimulation::set_clock_skew`]).
     pub fn set_clock_skew(&mut self, node: NodeId, skew: crate::ClockSkew) {
         self.profiles[node.0].clock_skew = Some(skew);
@@ -593,61 +623,72 @@ impl Simulation {
             let id = NodeId(i);
             let (runtime, skewed) =
                 crate::clock_skew::node_runtime(self.kernel.runtime(), profile.clock_skew);
-            let mut builder = EngineBuilder::new(profile.config)
-                .runtime(Arc::clone(&runtime))
-                .security_profile(profile.security)
-                .cs_observer(Arc::new(TraceCsObserver::new(
-                    Arc::clone(&trace),
-                    Arc::clone(&runtime),
-                    id,
-                )));
-            if profile.congestion_feedback {
-                builder = builder.with_congestion_feedback();
-            }
-            if let Some(v) = profile.validator {
-                builder = builder.validator(v);
-            }
-            if let Some(mgr) = profile.security_manager {
-                builder = builder.security(mgr);
-            }
-            if let Some(c) = self.configured.iter().find(|c| c.node == id) {
-                builder = ndn_config::boot::configure_data_path(builder, &c.cfg);
-                let loaded = match &c.cfg.security.identity {
-                    Some(_) => {
-                        let pib = c.cfg.security.pib_path.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "{}: [security] identity needs an explicit pib_path in a simulation",
-                                profile.label
-                            )
-                        })?;
-                        ndn_config::boot::load_identity(&c.cfg, std::path::Path::new(pib), None)
-                            .map_err(|e| {
-                                anyhow::anyhow!("{}: load [security] identity: {e}", profile.label)
-                            })?
-                            .map(|(mgr, _)| mgr)
-                    }
-                    None => None,
-                };
-                let mgr = match loaded {
-                    Some(mgr) => mgr,
-                    None => {
-                        ndn_config::boot::ephemeral_identity(&c.cfg, &profile.label)
-                            .map_err(|e| {
-                                anyhow::anyhow!("{}: ephemeral identity: {e}", profile.label)
-                            })?
-                            .0
-                    }
-                };
-                builder = builder.security(Arc::new(mgr));
-            }
             let discovery = Arc::new(DynamicDiscoveryHub::new());
-            builder.register_discovery(
-                Arc::clone(&discovery) as Arc<dyn ndn_discovery_core::DiscoveryProtocol>
-            );
-            for factory in &profile.factories {
-                builder = builder.face_factory(Arc::clone(factory));
-            }
-            let (engine, handle) = builder.build().await?;
+            let (engine, handle) = if let Some((engine, cancel)) = profile.external {
+                (engine, NodeHandle::External(cancel))
+            } else {
+                let mut builder = EngineBuilder::new(profile.config)
+                    .runtime(Arc::clone(&runtime))
+                    .security_profile(profile.security)
+                    .cs_observer(Arc::new(TraceCsObserver::new(
+                        Arc::clone(&trace),
+                        Arc::clone(&runtime),
+                        id,
+                    )));
+                if profile.congestion_feedback {
+                    builder = builder.with_congestion_feedback();
+                }
+                if let Some(v) = profile.validator {
+                    builder = builder.validator(v);
+                }
+                if let Some(mgr) = profile.security_manager {
+                    builder = builder.security(mgr);
+                }
+                if let Some(c) = self.configured.iter().find(|c| c.node == id) {
+                    builder = ndn_config::boot::configure_data_path(builder, &c.cfg);
+                    let loaded = match &c.cfg.security.identity {
+                        Some(_) => {
+                            let pib = c.cfg.security.pib_path.as_deref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "{}: [security] identity needs an explicit pib_path in a simulation",
+                                    profile.label
+                                )
+                            })?;
+                            ndn_config::boot::load_identity(&c.cfg, std::path::Path::new(pib), None)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "{}: load [security] identity: {e}",
+                                        profile.label
+                                    )
+                                })?
+                                .map(|(mgr, _)| mgr)
+                        }
+                        None => None,
+                    };
+                    let mgr = match loaded {
+                        Some(mgr) => mgr,
+                        None => {
+                            ndn_config::boot::ephemeral_identity(&c.cfg, &profile.label)
+                                .map_err(|e| {
+                                    anyhow::anyhow!("{}: ephemeral identity: {e}", profile.label)
+                                })?
+                                .0
+                        }
+                    };
+                    builder = builder.security(Arc::new(mgr));
+                }
+                builder.register_discovery(
+                    Arc::clone(&discovery) as Arc<dyn ndn_discovery_core::DiscoveryProtocol>
+                );
+                for factory in &profile.factories {
+                    builder = builder.face_factory(Arc::clone(factory));
+                }
+                if let Some(hook) = profile.builder_hook {
+                    builder = hook(builder);
+                }
+                let (engine, handle) = builder.build().await?;
+                (engine, NodeHandle::Owned(handle))
+            };
             engine.set_face_lifecycle_sink(Arc::new(TraceFaceSink::new(
                 Arc::clone(&trace),
                 Arc::clone(&runtime),
@@ -1113,9 +1154,30 @@ impl ndn_discovery_core::DiscoveryProtocol for DynamicDiscoveryHub {
     }
 }
 
+enum NodeHandle {
+    Owned(ShutdownHandle),
+    External(CancellationToken),
+}
+
+impl NodeHandle {
+    fn cancel_token(&self) -> CancellationToken {
+        match self {
+            Self::Owned(h) => h.cancel_token(),
+            Self::External(c) => c.clone(),
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Owned(h) => h.shutdown().await,
+            Self::External(c) => c.cancel(),
+        }
+    }
+}
+
 struct NodeEntry {
     engine: ForwarderEngine,
-    handle: ShutdownHandle,
+    handle: NodeHandle,
     label: String,
     skew: Option<Arc<crate::clock_skew::SkewedRuntime>>,
     discovery: Arc<DynamicDiscoveryHub>,
@@ -2324,31 +2386,39 @@ impl RunningSimulation {
         let id = NodeId(self.next_node.fetch_add(1, Ordering::Relaxed));
         let (runtime, skewed) =
             crate::clock_skew::node_runtime(self.kernel.runtime(), profile.clock_skew);
-        let mut builder = EngineBuilder::new(profile.config)
-            .runtime(Arc::clone(&runtime))
-            .security_profile(profile.security)
-            .cs_observer(Arc::new(TraceCsObserver::new(
-                Arc::clone(&self.trace),
-                Arc::clone(&runtime),
-                id,
-            )));
-        if profile.congestion_feedback {
-            builder = builder.with_congestion_feedback();
-        }
-        if let Some(v) = profile.validator {
-            builder = builder.validator(v);
-        }
-        if let Some(mgr) = profile.security_manager {
-            builder = builder.security(mgr);
-        }
         let discovery = Arc::new(DynamicDiscoveryHub::new());
-        builder.register_discovery(
-            Arc::clone(&discovery) as Arc<dyn ndn_discovery_core::DiscoveryProtocol>
-        );
-        for factory in &profile.factories {
-            builder = builder.face_factory(Arc::clone(factory));
-        }
-        let (engine, handle) = builder.build().await?;
+        let (engine, handle) = if let Some((engine, cancel)) = profile.external {
+            (engine, NodeHandle::External(cancel))
+        } else {
+            let mut builder = EngineBuilder::new(profile.config)
+                .runtime(Arc::clone(&runtime))
+                .security_profile(profile.security)
+                .cs_observer(Arc::new(TraceCsObserver::new(
+                    Arc::clone(&self.trace),
+                    Arc::clone(&runtime),
+                    id,
+                )));
+            if profile.congestion_feedback {
+                builder = builder.with_congestion_feedback();
+            }
+            if let Some(v) = profile.validator {
+                builder = builder.validator(v);
+            }
+            if let Some(mgr) = profile.security_manager {
+                builder = builder.security(mgr);
+            }
+            builder.register_discovery(
+                Arc::clone(&discovery) as Arc<dyn ndn_discovery_core::DiscoveryProtocol>
+            );
+            for factory in &profile.factories {
+                builder = builder.face_factory(Arc::clone(factory));
+            }
+            if let Some(hook) = profile.builder_hook {
+                builder = hook(builder);
+            }
+            let (engine, handle) = builder.build().await?;
+            (engine, NodeHandle::Owned(handle))
+        };
         engine.set_face_lifecycle_sink(Arc::new(TraceFaceSink::new(
             Arc::clone(&self.trace),
             Arc::clone(&runtime),

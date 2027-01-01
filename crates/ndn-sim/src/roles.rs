@@ -8,41 +8,60 @@
 //!   LinkHello over `ndn_link::EngineFaces`).
 
 use std::collections::HashMap;
+#[cfg(feature = "quic-overlay")]
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+#[cfg(feature = "repo")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+#[cfg(feature = "repo")]
 use ndn_app::EngineAppExt;
+#[cfg(feature = "routing")]
 use ndn_discovery_core::NeighborContext;
+#[cfg(feature = "routing")]
 use ndn_discovery_core::neighbor::{NeighborEntry, NeighborUpdate};
 use ndn_engine::ForwarderEngine;
+#[cfg(feature = "routing")]
 use ndn_engine::RoutingProtocol;
 use ndn_face_local::InProcFace;
+#[cfg(feature = "quic-overlay")]
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
+#[cfg(feature = "quic-overlay")]
 use ndn_link::{
     ConfiguredEndpoints, DirectOptions, EngineFaces, LinkMode, LinkReliability, LinkSetup,
     LinkTrust, Links, PeerSpec, RelayOptions, RelayService, ServePolicy,
 };
 use ndn_packet::{Data, Name};
+#[cfg(feature = "repo")]
 use ndn_repo::{Repo, RepoService, RepoServiceConfig};
+#[cfg(feature = "routing")]
 use ndn_routing::NeighborConfig;
+#[cfg(feature = "routing")]
 use ndn_routing::nlsr::{NlsrConfig, NlsrIo, NlsrProtocol, NlsrSecurity};
+#[cfg(feature = "routing")]
 use ndn_routing::protocols::dv::signing::DvTrust;
+#[cfg(feature = "routing")]
 use ndn_routing::protocols::dv::{DvConfig, DvProtocol};
+#[cfg(feature = "quic-overlay")]
+use ndn_security::Keyring;
 use ndn_security::{
-    Certificate, Ed25519Signer, Keyring, SecurityProfile, SignWith, Signer, TrustSchema, Validator,
+    Certificate, Ed25519Signer, SecurityProfile, SignWith, Signer, TrustSchema, Validator,
     encode_cert_data,
 };
+#[cfg(feature = "repo")]
 use ndn_sync::{MemoryStore, SvSyncConfig};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "repo")]
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "quic-overlay")]
 use tokio_util::task::TaskTracker;
 
+#[cfg(any(feature = "routing", feature = "repo", feature = "quic-overlay"))]
 use crate::topology::{NodeId, RunningSimulation};
 
 // ---------------------------------------------------------------------------
@@ -303,7 +322,9 @@ fn default_nlsr_calc_secs() -> u32 {
 
 /// Live handle to a running dynamic routing mesh (DV or NLSR) on a [`RunningSimulation`].
 pub struct RoutingMesh {
+    #[cfg(feature = "routing")]
     pub dv: HashMap<NodeId, Arc<DvProtocol>>,
+    #[cfg(feature = "routing")]
     pub nlsr: HashMap<NodeId, Arc<NlsrProtocol>>,
 }
 
@@ -312,6 +333,7 @@ pub struct RoutingMesh {
 /// Wires per-node `InProcFace` fetch/produce pairs, seeds every neighbor face from the fabric's
 /// links, calls `DvProtocol::prepare`, enables the protocol in `engine.routing()`, and advertises
 /// `advertisements`.
+#[cfg(feature = "routing")]
 pub async fn enable_dv_mesh(
     fabric: &RunningSimulation,
     network: &str,
@@ -412,6 +434,7 @@ pub async fn enable_dv_mesh(
 }
 
 /// Enable real `ndn-routing` `NlsrProtocol` across `nodes` on a live fabric.
+#[cfg(feature = "routing")]
 pub async fn enable_nlsr_mesh(
     fabric: &RunningSimulation,
     network: &str,
@@ -525,11 +548,13 @@ pub async fn enable_nlsr_mesh(
 // ---------------------------------------------------------------------------
 
 /// Handle to a running real workspace app mounted on a simulated node.
+#[cfg(feature = "repo")]
 pub struct MountedService {
     cancel: CancellationToken,
     pub count: Arc<AtomicU64>,
 }
 
+#[cfg(feature = "repo")]
 impl MountedService {
     pub fn stop(&self) {
         self.cancel.cancel();
@@ -541,6 +566,7 @@ impl MountedService {
 }
 
 /// Mount a real [`ndn_repo::RepoService`] (backed by `MemoryStore`) onto `node`'s forwarder.
+#[cfg(feature = "repo")]
 pub fn mount_repo(
     fabric: &RunningSimulation,
     node: NodeId,
@@ -650,6 +676,7 @@ pub fn mount_repo(
 }
 
 /// Mount a real SVS publisher (`ndn_app::EngineAppExt::app_node`) on `node`.
+#[cfg(feature = "repo")]
 pub async fn mount_svs_publisher(
     fabric: &RunningSimulation,
     node: NodeId,
@@ -702,6 +729,7 @@ pub async fn mount_svs_publisher(
 }
 
 /// Mount a real SVS subscriber (`ndn_app::EngineAppExt::app_node`) on `node`.
+#[cfg(feature = "repo")]
 pub async fn mount_svs_subscriber(
     fabric: &RunningSimulation,
     node: NodeId,
@@ -748,6 +776,7 @@ pub async fn mount_svs_subscriber(
 // 4. Real ndn-link QUIC Overlay (loopback QUIC peer admission on sim engines)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "quic-overlay")]
 struct SimLinkTrust {
     keyring: Arc<Keyring>,
     own_chain: Vec<Bytes>,
@@ -755,6 +784,7 @@ struct SimLinkTrust {
     own_fp: KeyFingerprint,
 }
 
+#[cfg(feature = "quic-overlay")]
 impl LinkTrust for SimLinkTrust {
     fn keyring(&self) -> &Arc<Keyring> {
         &self.keyring
@@ -782,6 +812,7 @@ impl LinkTrust for SimLinkTrust {
 }
 
 /// Live handle to a real `ndn-link` QUIC overlay node mounted on a simulated `ForwarderEngine`.
+#[cfg(feature = "quic-overlay")]
 pub struct OverlayNode {
     pub node: NodeId,
     pub fingerprint: KeyFingerprint,
@@ -791,6 +822,7 @@ pub struct OverlayNode {
     tasks: TaskTracker,
 }
 
+#[cfg(feature = "quic-overlay")]
 impl OverlayNode {
     pub async fn shutdown(self) {
         self.cancel.cancel();
@@ -803,6 +835,7 @@ impl OverlayNode {
 /// `ndn_link::EngineFaces` and real loopback QUIC sockets).
 ///
 /// Requires a Tokio I/O-capable kernel (`WallClockKernel` or `VirtualKernel`).
+#[cfg(feature = "quic-overlay")]
 pub fn mount_quic_overlay_node(
     fabric: &RunningSimulation,
     node: NodeId,

@@ -847,67 +847,77 @@ impl Scenario {
     ) -> Result<Option<RoutingMesh>> {
         self.apply_bridges(fabric).await?;
         let routing = if let Some(rs) = &self.routing {
-            match rs {
-                RoutingSpec::Dv {
-                    network,
-                    nodes,
-                    advertise,
-                    interval_ms,
-                } => {
-                    let target_nodes = if nodes.is_empty() {
-                        fabric.node_ids()
-                    } else {
-                        nodes
+            #[cfg(feature = "routing")]
+            {
+                match rs {
+                    RoutingSpec::Dv {
+                        network,
+                        nodes,
+                        advertise,
+                        interval_ms,
+                    } => {
+                        let target_nodes = if nodes.is_empty() {
+                            fabric.node_ids()
+                        } else {
+                            nodes
+                                .iter()
+                                .map(|nr| nr.resolve_live(fabric))
+                                .collect::<Result<Vec<_>>>()?
+                        };
+                        let advs: Vec<(NodeId, String)> = advertise
                             .iter()
-                            .map(|nr| nr.resolve_live(fabric))
-                            .collect::<Result<Vec<_>>>()?
-                    };
-                    let advs: Vec<(NodeId, String)> = advertise
-                        .iter()
-                        .map(|a| Ok((a.node.resolve_live(fabric)?, a.prefix.clone())))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(
-                        crate::roles::enable_dv_mesh(
-                            fabric,
-                            network,
-                            &target_nodes,
-                            &advs,
-                            Duration::from_millis(*interval_ms),
+                            .map(|a| Ok((a.node.resolve_live(fabric)?, a.prefix.clone())))
+                            .collect::<Result<Vec<_>>>()?;
+                        Some(
+                            crate::roles::enable_dv_mesh(
+                                fabric,
+                                network,
+                                &target_nodes,
+                                &advs,
+                                Duration::from_millis(*interval_ms),
+                            )
+                            .await?,
                         )
-                        .await?,
-                    )
-                }
-                RoutingSpec::Nlsr {
-                    network,
-                    nodes,
-                    advertise,
-                    hello_interval_secs,
-                    routing_calc_interval_secs,
-                } => {
-                    let target_nodes = if nodes.is_empty() {
-                        fabric.node_ids()
-                    } else {
-                        nodes
+                    }
+                    RoutingSpec::Nlsr {
+                        network,
+                        nodes,
+                        advertise,
+                        hello_interval_secs,
+                        routing_calc_interval_secs,
+                    } => {
+                        let target_nodes = if nodes.is_empty() {
+                            fabric.node_ids()
+                        } else {
+                            nodes
+                                .iter()
+                                .map(|nr| nr.resolve_live(fabric))
+                                .collect::<Result<Vec<_>>>()?
+                        };
+                        let advs: Vec<(NodeId, String)> = advertise
                             .iter()
-                            .map(|nr| nr.resolve_live(fabric))
-                            .collect::<Result<Vec<_>>>()?
-                    };
-                    let advs: Vec<(NodeId, String)> = advertise
-                        .iter()
-                        .map(|a| Ok((a.node.resolve_live(fabric)?, a.prefix.clone())))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(
-                        crate::roles::enable_nlsr_mesh(
-                            fabric,
-                            network,
-                            &target_nodes,
-                            &advs,
-                            *hello_interval_secs,
-                            *routing_calc_interval_secs,
+                            .map(|a| Ok((a.node.resolve_live(fabric)?, a.prefix.clone())))
+                            .collect::<Result<Vec<_>>>()?;
+                        Some(
+                            crate::roles::enable_nlsr_mesh(
+                                fabric,
+                                network,
+                                &target_nodes,
+                                &advs,
+                                *hello_interval_secs,
+                                *routing_calc_interval_secs,
+                            )
+                            .await?,
                         )
-                        .await?,
-                    )
+                    }
                 }
+            }
+            #[cfg(not(feature = "routing"))]
+            {
+                let _ = rs;
+                bail!(
+                    "scenario declares [routing] but `ndn-sim` was built without the `routing` feature"
+                );
             }
         } else {
             None

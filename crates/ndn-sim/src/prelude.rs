@@ -14,10 +14,13 @@ pub use crate::medium::{
 };
 pub use crate::profile::NodeProfile;
 pub use crate::radio::{RadioBus, RadioMcs, SimRadioFace};
-pub use crate::roles::{
-    RoutingMesh, RoutingSpec, TrustDomain, TrustSpec, enable_dv_mesh, enable_nlsr_mesh,
-    mount_quic_overlay_node, mount_repo, mount_svs_publisher, mount_svs_subscriber,
-};
+#[cfg(feature = "quic-overlay")]
+pub use crate::roles::mount_quic_overlay_node;
+pub use crate::roles::{RoutingMesh, RoutingSpec, TrustDomain, TrustSpec};
+#[cfg(feature = "routing")]
+pub use crate::roles::{enable_dv_mesh, enable_nlsr_mesh};
+#[cfg(feature = "repo")]
+pub use crate::roles::{mount_repo, mount_svs_publisher, mount_svs_subscriber};
 pub use crate::scenario::{AppRef, KernelSpec, NodeRef, Scenario};
 pub use crate::sim_face::{FrameMatcher, HoldRule};
 pub use crate::sim_link::{FaceProfile, LinkConfig};

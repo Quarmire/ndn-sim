@@ -1,19 +1,47 @@
 //! [`LinkModel`] (ndn-lab slice 4): the **logical** 802.11n link — the RSSI/SNR → MCS →
 //! per-frame delivery-probability relationship that the named-radio sim face draws against.
 //!
-//! The design note assumed a `measure::LinkModel` already existed in ndn-rs; it does not, so
-//! this authors it here, on top of the *real* primitives that do exist in
-//! [`ndn_frame_io`]: the single-stream 20 MHz MCS rate table ([`mcs_phy_rate_bps`]), the
-//! RSSI→MCS heuristic ([`mcs_for_rssi`]), and the verified rate ceiling
-//! ([`MAX_RELIABLE_MCS`]). The model is **deterministic pure math** — the *randomness* (the
-//! per-frame erasure draw) lives in the radio bus, not here.
-//!
-//! "Logically correct, not physically perfect": the goal is the right *relationships* —
-//! delivery rises with SNR, falls as you push to a higher MCS at fixed SNR, and the best
-//! sustainable MCS climbs as a peer approaches — not calibrated PER curves. Those
-//! monotonicities are what the tests assert.
+//! Pure IEEE 802.11n single-stream 20 MHz MCS rate table ([`mcs_phy_rate_bps`]),
+//! RSSI→MCS heuristic ([`mcs_for_rssi`]), and rate ceiling ([`MAX_RELIABLE_MCS`])
+//! matching `ndn-radio-hal` / `ndn-frame-io` without pulling hardware driver crates
+//! into `ndn-sim`'s dependency tree. The model is **deterministic pure math** — the
+//! per-frame erasure draw lives in the radio bus, not here.
 
-pub use ndn_frame_io::{MAX_RELIABLE_MCS, mcs_for_rssi, mcs_phy_rate_bps};
+/// Maximum reliable 802.11n single-stream 20 MHz MCS index (matches `ndn-radio-hal`).
+pub const MAX_RELIABLE_MCS: u8 = 7;
+
+/// Maximum 802.11 monitor-mode frame payload bytes (matches `ndn-frame-io::MONITOR_MTU`).
+pub const MONITOR_MTU: usize = 2272;
+
+/// Map an observed RSSI (dBm) to an 802.11n single-stream 20 MHz MCS index,
+/// capped at [`MAX_RELIABLE_MCS`].
+pub fn mcs_for_rssi(rssi_dbm: i8) -> u8 {
+    let raw = match rssi_dbm {
+        r if r >= -55 => 7,
+        r if r >= -62 => 6,
+        r if r >= -68 => 5,
+        r if r >= -72 => 4,
+        r if r >= -76 => 3,
+        r if r >= -80 => 2,
+        r if r >= -84 => 1,
+        _ => 0,
+    };
+    raw.min(MAX_RELIABLE_MCS)
+}
+
+/// PHY data rate (bits/s) of an 802.11n single-stream 20 MHz MCS, long guard interval.
+pub fn mcs_phy_rate_bps(mcs_index: u8) -> u32 {
+    match mcs_index {
+        0 => 6_500_000,
+        1 => 13_000_000,
+        2 => 19_500_000,
+        3 => 26_000_000,
+        4 => 39_000_000,
+        5 => 52_000_000,
+        6 => 58_500_000,
+        _ => 65_000_000,
+    }
+}
 
 /// Receiver noise floor, dBm. `snr = rssi − noise_floor`.
 pub const NOISE_FLOOR_DBM: f64 = -95.0;

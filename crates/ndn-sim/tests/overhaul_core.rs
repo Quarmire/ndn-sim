@@ -1122,3 +1122,80 @@ fn auto_strategy_adapts_off_slow_link_and_recovers_after_idle_decay() {
         fabric.shutdown().await;
     });
 }
+
+// ---------------------------------------------------------------------------
+// 8. Downstream agent ergonomics: builder hook, external engine, prefix HoldRule, wifi()
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_engine_and_builder_hook_work_inside_simulation() {
+    VirtualKernel::new().run(|kernel| async move {
+        let rt = kernel.runtime();
+        // Build an external ForwarderEngine (like ndn-agent's Person / NdnNode does) on the
+        // simulation's VirtualKernel runtime.
+        let (ext_engine, ext_shutdown) = ndn_engine::EngineBuilder::new(EngineConfig::default())
+            .runtime(Arc::clone(&rt))
+            .build()
+            .await
+            .unwrap();
+        let ext_cancel = ext_shutdown.cancel_token();
+
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_ran);
+
+        let mut sim = Simulation::new().kernel(kernel);
+        let a = sim.add_node_with_builder("custom-a", EngineConfig::default(), move |b| {
+            hook_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            b
+        });
+        let b = sim.add_external_engine("ext-b", ext_engine, ext_cancel);
+
+        sim.link_profiled(a, b, FaceProfile::wifi());
+        sim.add_route(a, "/pair", b);
+        sim.add_app(
+            b,
+            AppSpec::Producer {
+                prefix: "/pair".into(),
+                content: Some("paired".into()),
+                freshness_ms: Some(0),
+            },
+        );
+
+        let fabric = sim.start().await.unwrap();
+        assert!(hook_ran.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Targeted prefix HoldRule::all stalls `/pair/pake` (including UDP LP retries) while
+        // letting sibling `/pair/hint` pass immediately!
+        fabric
+            .hold_link(
+                a,
+                b,
+                ndn_sim::HoldRule::all(
+                    ndn_sim::FrameMatcher::InterestPrefix(Name::from_str("/pair/pake").unwrap()),
+                    Duration::from_secs(10),
+                ),
+            )
+            .unwrap();
+
+        let hint = fetch_one(&fabric, a, "/pair/hint/1", Duration::from_secs(1))
+            .await
+            .expect("unmatched sibling prefix must bypass prefix HoldRule");
+        assert_eq!(hint.content(), Some(&Bytes::from_static(b"paired")));
+
+        let pake = fetch_one(&fabric, a, "/pair/pake/1", Duration::from_millis(800)).await;
+        assert!(
+            pake.is_err(),
+            "HoldRule::all(InterestPrefix) must stall matching prefix including LP retries"
+        );
+
+        // Clearing the hold restores `/pair/pake` immediately.
+        fabric.heal();
+        let ok = fetch_one(&fabric, a, "/pair/pake/2", Duration::from_secs(1))
+            .await
+            .expect("after heal, /pair/pake must succeed");
+        assert_eq!(ok.content(), Some(&Bytes::from_static(b"paired")));
+
+        fabric.shutdown().await;
+        ext_shutdown.shutdown().await;
+    });
+}

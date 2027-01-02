@@ -1059,6 +1059,7 @@ fn stamp_congestion_mark(pkt: &Bytes) -> Bytes {
                 congestion_mark: Some(lp.congestion_mark.unwrap_or(0).saturating_add(1)),
                 side_route: lp.side_route,
                 private_answer: lp.private_answer,
+                prefix_announcement: lp.prefix_announcement,
             };
             return encode_lp_with_headers(&frag, &headers);
         }

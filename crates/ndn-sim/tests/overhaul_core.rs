@@ -1030,13 +1030,13 @@ fn auto_strategy_adapts_off_slow_link_and_recovers_after_idle_decay() {
             "primary",
             client,
             server,
-            FaceProfile::internal().with_link(delay_link(5)),
+            FaceProfile::udp().with_link(delay_link(5)),
         );
         let backup = sim.link_named(
             "backup",
             client,
             server,
-            FaceProfile::internal().with_link(delay_link(5)),
+            FaceProfile::udp().with_link(delay_link(5)),
         );
         sim.add_route_via_link_with_cost(client, "/notes", primary, 10);
         sim.add_route_via_link_with_cost(client, "/notes", backup, 25);

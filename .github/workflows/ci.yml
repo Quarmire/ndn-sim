@@ -26,17 +26,17 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: ndn-sim }
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "daa4c1d29b549a91e36c365627569798a8de1c85", path: ndn-rs } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "5f435c5cf8c7689cd1370823a7e0722ee94bf2b9", path: ndn-rs } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "f4bab11ef7799022c4712cea6bf57629566b315b", path: ndn-ext } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "263a318728a52ff623b8aa25f8ff1f05094576ce", path: ndn-ext } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "75944cb6d276bb2a47ae0062afa499fa8f1fc781", path: ndn-radio-drivers } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "1525e3c219f0c3f37cba1b2c504606e20cd448c7", path: ndn-radio } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "5db2f82e8cf6cec099f4452fe5b28ed62b2a8885", path: ndn-repo } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "d4d70d341cd611feb7ccdcac5a1df13dce8bfe5b", path: ndn-repo } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-fwd", ref: "48599d87a6911f542ee2e262965a5432598329d7", path: ndn-fwd } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-fwd", ref: "3461bb418db453b37c5b01b6931960a252efc72b", path: ndn-fwd } # pinned sibling; bump deliberately
       - uses: dtolnay/rust-toolchain@stable
         with: { components: rustfmt, clippy }
       - uses: actions/cache@v4
@@ -88,15 +88,15 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: ndn-sim }
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "daa4c1d29b549a91e36c365627569798a8de1c85", path: ndn-rs } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: "5f435c5cf8c7689cd1370823a7e0722ee94bf2b9", path: ndn-rs } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "f4bab11ef7799022c4712cea6bf57629566b315b", path: ndn-ext } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-ext", ref: "263a318728a52ff623b8aa25f8ff1f05094576ce", path: ndn-ext } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: "75944cb6d276bb2a47ae0062afa499fa8f1fc781", path: ndn-radio-drivers } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: "1525e3c219f0c3f37cba1b2c504606e20cd448c7", path: ndn-radio } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "5db2f82e8cf6cec099f4452fe5b28ed62b2a8885", path: ndn-repo } # pinned sibling; bump deliberately
+        with: { repository: "${{ github.repository_owner }}/ndn-repo", ref: "d4d70d341cd611feb7ccdcac5a1df13dce8bfe5b", path: ndn-repo } # pinned sibling; bump deliberately
       - uses: actions/checkout@v4
         with: { repository: named-data/ndnd, path: ndnd }
       - uses: dtolnay/rust-toolchain@stable

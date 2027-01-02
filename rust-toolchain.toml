@@ -1,0 +1,5 @@
+# Pinned dev/CI toolchain matching ndn-rs, ndn-ext, and ndn-fwd.
+# Bump deliberately — it changes what rustfmt/clippy enforce.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
